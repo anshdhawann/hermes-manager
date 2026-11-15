@@ -30,12 +30,13 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import shutil
 import time
 from pathlib import Path
 from typing import Any, Optional
 
-from . import common, guards, ledger, mcp_manager, rename as _rename, skill_manager
+from . import common, deploy_lock, guards, ledger, mcp_manager, rename as _rename, skill_manager
 
 log = logging.getLogger("hermes_manager")
 NAME = "hermes-manager"
@@ -91,12 +92,54 @@ def _home() -> Path:
     return common.home()
 
 
-def reload_everywhere() -> dict[str, Any]:
+def _lock_owner(session_id: Optional[str] = None) -> tuple[str, str]:
+    """Who a reload takes the deploy lock as: the chat asking (so a chat holding the lock for its own deploy
+    may reload), else a script's DEPLOY_LOCK_OWNER, else a one-off owner that never re-enters."""
+    if session_id:   # in the gateway: the chat (the gateway's own environment is not the chat's)
+        return f"hermes:{session_id}", "a plugin reload from a Hermes chat"
+    env = os.environ.get("DEPLOY_LOCK_OWNER", "").strip()   # Terminal / a script under `deploy-lock run`
+    if env:
+        return env, env
+    sid = os.environ.get("HERMES_SESSION_ID", "").strip()    # a Hermes chat's terminal command
+    if sid:
+        return f"hermes:{sid}", "a plugin reload from a Hermes chat"
+    return f"auto:plugin-reload#{os.getpid()}-{time.monotonic_ns()}", "a plugin reload"
+
+
+def lock_busy(session_id: Optional[str] = None) -> Optional[str]:
+    """The deploy lock's busy message when someone else holds it (a phone deploy, a gateway restart, another
+    reload), else None. Never raises: a broken lock file must not stop plugin management."""
+    try:
+        holder = deploy_lock.read()
+    except Exception as exc:
+        log.warning("hermes-manager: deploy lock unreadable: %s", exc)
+        return None
+    if holder is None or holder.get("owner") == _lock_owner(session_id)[0]:
+        return None
+    return deploy_lock.message(holder)
+
+
+def reload_everywhere(session_id: Optional[str] = None) -> dict[str, Any]:
     """Force plugin re-discovery in every running Hermes process of this profile: the Desktop/dashboard
     backend (``hermes serve``, if one runs) and the gateway. Never raises.
 
+    Takes the machine-wide deploy lock (deploy_lock.py) for the reload, so it never runs during a phone
+    deploy, a gateway restart or another reload; then the result is ``{"busy": message}`` and nothing ran.
+
     Returns ``{"backend": answer | None, "gateway": answer | None}``: None means that process did not
     answer (not running, or too old for the verb)."""
+    owner, label = _lock_owner(session_id)
+    try:
+        with deploy_lock.held("plugin-reload", owner=owner, label=label, ttl=300):
+            return _reload_all()
+    except deploy_lock.Busy as busy:
+        return {"backend": None, "gateway": None, "busy": str(busy)}
+    except OSError as exc:  # the lock folder cannot be written: reload anyway, as before the lock existed
+        log.warning("hermes-manager: deploy lock not usable (%s); reloading without it", exc)
+        return _reload_all()
+
+
+def _reload_all() -> dict[str, Any]:
     from hermes_cli.plugins_activation import notify_serve_backend, reload_running_gateway
     out: dict[str, Any] = {"backend": None, "gateway": None}
     try:
@@ -114,6 +157,8 @@ def reload_everywhere() -> dict[str, Any]:
 
 def summary(result: dict[str, Any]) -> str:
     """Plain lines for Terminal and chat."""
+    if result.get("busy"):
+        return f"Not reloaded. {result['busy']}"
     lines = []
     gw = result.get("gateway")
     if gw is None:
@@ -174,7 +219,7 @@ async def _slash(raw_args: str = "", session_id: Optional[str] = None, session_k
     if busy:
         return (f"Not reloading: {len(busy)} other chat(s) are mid-reply ({', '.join(busy[:3])}). "
                 "Try again when they finish, or send /reload-plugins now.")
-    result = await asyncio.to_thread(reload_everywhere)
+    result = await asyncio.to_thread(reload_everywhere, session_id)
     return summary(result)
 
 
@@ -544,6 +589,12 @@ def _change(action: str, name: str, args: dict, session_id: Optional[str], conve
                                       "`hermes plugins disable hermes-manager`."}
     if action == "create":
         return _create(name, str(args.get("description") or ""), session_id)
+    if action in ("reload", "disable", "delete", "rename", "enable"):
+        # Before any change: a phone deploy, gateway restart or reload elsewhere holds the deploy lock, and a
+        # change whose reload is then refused would leave config and the running gateway disagreeing.
+        locked = lock_busy(session_id)
+        if locked:
+            return {"ok": False, "busy_lock": True, "message": f"Not changed. {locked}"}
     if action in ("reload", "disable", "delete", "rename"):
         busy = [] if args.get("now") is True else [
             b for b in _busy_chats(session_id) if b not in (conversation_id, session_id)]   # never this chat
@@ -552,7 +603,7 @@ def _change(action: str, name: str, args: dict, session_id: Optional[str], conve
                     "message": f"{len(busy)} other chat(s) are mid-reply ({', '.join(busy[:3])}). "
                                "Wait and call again; pass now=true only if the user asked."}
     if action == "reload":
-        result = reload_everywhere()
+        result = reload_everywhere(session_id)
         return {"ok": bool((result.get("gateway") or {}).get("reloaded")), "summary": summary(result)}
     if action == "delete":
         return _delete(name)
@@ -651,12 +702,19 @@ def _cli_setup(parser) -> None:
 
 
 def _cli_run(args) -> None:
+    locked = lock_busy()
+    if locked:
+        print(f"Not reloading. {locked}")
+        raise SystemExit(deploy_lock.BUSY)
     busy = [] if getattr(args, "now", False) else _busy_chats()
     if busy:
         print(f"Not reloading: {len(busy)} chat(s) are mid-reply ({', '.join(busy[:3])}). "
               "Try again when they finish, or run: hermes reload-plugins --now")
         return
-    print(summary(reload_everywhere()))
+    result = reload_everywhere()
+    print(summary(result))
+    if result.get("busy"):
+        raise SystemExit(deploy_lock.BUSY)
 
 
 def register(ctx) -> None:

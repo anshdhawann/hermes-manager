@@ -1,12 +1,13 @@
 name: hermes-manager
-version: 0.4.1
+version: 0.5.0
 description: >-
   Let Hermes manage its own plugins, skills and MCP servers without a restart. Tools: plugin_manager
   (list, create, enable, disable, delete, rename, reload, log, undo), skill_manager (list, enable, disable) and
   mcp_manager (list, add, enable, disable, reconnect, login). Turning on any plugin, even one Hermes made,
   shows an approval card; so do changes to the user's things, every MCP add and installs into ~/.hermes.
   Every change is logged (/manager-log) and can be undone (/manager-undo). Also `hermes reload-plugins`
-  and /reload-plugins.
+  and /reload-plugins. Reloads take a machine-wide deploy lock (deploy_lock.py, `~/.hermes/bin/deploy-lock`)
+  so they never run during a deploy or restart.
 author: anshdhawann
 license: Apache-2.0
 homepage: https://github.com/anshdhawann/hermes-manager

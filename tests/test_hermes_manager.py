@@ -18,6 +18,8 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parents[1]
 HOME = Path(tempfile.mkdtemp())
+import os  # noqa: E402
+os.environ["DEPLOY_LOCK_FILE"] = str(HOME / "locks" / "deploy.json")   # never the real lock
 (HOME / "plugins").mkdir()
 CONFIG: dict = {}
 calls: list = []
@@ -778,6 +780,66 @@ def test_two_cds_in_one_command_do_not_hang():
     cmd = "cd /tmp/a && ls x; cd /tmp/b && grep -rn y src"
     paths = guards.touched("terminal", {"command": cmd, "workdir": "/tmp/w"}, guess_home=True)
     assert Path("/tmp/b/src") in paths and Path("/tmp/w") in paths
+
+
+def _hold_lock(owner="phone-thread", what="phone"):
+    from hermes_manager import deploy_lock
+    deploy_lock.acquire(what, owner=owner, label="“Fix threads scroll”", ttl=600)
+    return deploy_lock
+
+
+def test_deploy_lock_refuses_reloads_while_someone_deploys():
+    dl = _hold_lock()
+    n = calls.count("gateway")
+    try:
+        out = J(hm._tool({"action": "reload"}, session_id="main"))
+        assert out["ok"] is False and out["busy_lock"] and "phone app deploy" in out["message"], out
+        assert "Fix threads scroll" in out["message"] and calls.count("gateway") == n, "nothing reloaded"
+        slash = asyncio.run(hm._slash("now", session_id="me"))
+        assert slash.startswith("Not reloaded. Busy:") and "phone app deploy" in slash, slash
+        before = copy.deepcopy(CONFIG)
+        out = J(hm._tool({"action": "disable", "name": "anything"}, session_id="main"))
+        assert out["ok"] is False and out["busy_lock"] and CONFIG == before, "no change while the lock is held"
+    finally:
+        dl.release(force=True)
+    assert J(hm._tool({"action": "reload"}, session_id="main"))["ok"] is True, "free again: reloads go on"
+
+
+def test_a_reload_holds_the_lock_while_it_runs_and_frees_it_after():
+    from hermes_manager import deploy_lock
+    seen = []
+    act = sys.modules["hermes_cli.plugins_activation"]
+    real = act.reload_running_gateway
+    act.reload_running_gateway = lambda: (seen.append(deploy_lock.read()), {"reloaded": True, "plugins": ["a"]})[1]
+    try:
+        assert J(hm._tool({"action": "reload"}, session_id="main"))["ok"] is True
+    finally:
+        act.reload_running_gateway = real
+    assert seen[0]["what"] == "plugin-reload" and seen[0]["owner"] == "hermes:main", seen
+    assert deploy_lock.read() is None, "freed after the reload"
+
+
+def test_the_chat_holding_the_lock_may_reload_itself():
+    dl = _hold_lock(owner="hermes:main", what="merge")
+    try:
+        assert J(hm._tool({"action": "reload"}, session_id="main"))["ok"] is True
+        assert dl.read()["owner"] == "hermes:main", "its own take is still held after the reload"
+        assert J(hm._tool({"action": "reload"}, session_id="other-chat"))["ok"] is False
+    finally:
+        dl.release(force=True)
+
+
+def test_cli_reload_exits_busy_when_locked():
+    dl = _hold_lock()
+    try:
+        try:
+            hm._cli_run(types.SimpleNamespace(now=True))
+        except SystemExit as e:
+            assert e.code == dl.BUSY
+        else:
+            raise AssertionError("no exit")
+    finally:
+        dl.release(force=True)
 
 
 if __name__ == "__main__":

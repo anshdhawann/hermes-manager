@@ -63,6 +63,24 @@ Read this before you install it.
 - **Unattended runs:** cards go through Hermes' approval system, so under cron or other non-interactive runs a
   change that needs a card fails closed instead of waiting.
 
+## Deploy lock
+
+One phone deploy, plugin reload or gateway restart at a time on this computer, whoever starts it (a Hermes chat,
+Claude Code, Terminal, a script). `deploy_lock.py` is a small lock file (`~/.hermes/locks/deploy.json`, made with an
+atomic hard link) and a command line; install puts `~/.hermes/bin/deploy-lock` in front of it.
+
+```
+deploy-lock run <what> [--wait SEC] -- <command>   # take it, run, give it back (busy: exit 75 with who and since when)
+deploy-lock take <what> --owner NAME               # hold it across steps (merge + deploy), frees itself after 20 min
+deploy-lock release --owner NAME
+deploy-lock status
+```
+
+Every reload here (`/reload-plugins`, `hermes reload-plugins`, `plugin_manager` reload/enable/disable/delete/rename)
+takes it and refuses while someone else holds it, before changing anything. The chat holding it may still reload.
+A holder whose process ended, or that is past its ttl, no longer blocks. The owner is `--owner`, else
+`$DEPLOY_LOCK_OWNER`, else the Hermes chat (`$HERMES_SESSION_ID`), else the Claude Code session, else a one-off.
+
 ## Who can change what
 
 1. **No card.** Listing, reloading and reading the log. Turning off or deleting (to a backup) a plugin
@@ -194,6 +212,8 @@ If Hermes adds public seams for these, the plugin will move to them.
 ## Tests
 
 `~/.hermes/hermes-agent/venv/bin/python -I tests/test_hermes_manager.py` runs the unit tests with Hermes stubbed out. Any Python 3.11+ with PyYAML works; without PyYAML the tests stop and say so.
+`bash tests/test_deploy_lock.sh` tests the deploy-lock command line (two runs at once, re-entry, take/release, stale
+holders, `--wait`, an 8-way race) against a temp lock file.
 
 `scripts/livetest.sh` runs real Hermes in a throwaway home. It covers a real MCP server, a real skill and
 a real plugin, and never touches `~/.hermes`. Set `HERMES_AGENT_DIR` if your hermes-agent checkout is not
