@@ -682,6 +682,42 @@ def test_audit_plugin_edit_card_resolves_workdir_cd_dot_and_real_paths():
     assert card("terminal", command="grep -r x . 2>/dev/null", workdir=str(root)) is None, "2>/dev/null is not a write"
 
 
+
+def test_edit_card_counts_only_destinations_and_names_only_plugins_written_to():
+    """Every edit card raised live on 2026-11-24 (tests/edit_card_cases.json, paths moved into the test home):
+    reading, backing up, diffing or listing a plugin never asks; writing into one does, naming only that one."""
+    for k in ("gate-installs", "hermes-manager", "tasks", "routines", "main-threads", "voice-dictionary",
+              "antigravity-acp", "notes-a", "notes-b"):
+        make_plugin(k)
+    cases = json.loads((ROOT / "tests" / "edit_card_cases.json").read_text().replace("HERMES_HOME_X", str(HOME)))
+    for c in cases:
+        r = card(c["tool"], **c["args"])
+        if c["card"]:
+            assert r and r["action"] == "approve", c["msg"]
+            named = r["message"].split("?")[0]
+            assert named.count(",") == 0 and ("antigravity-acp" in named or "voice-dictionary" in named), (c["msg"], named)
+        else:
+            assert r is None, (c["msg"], r and r["message"][:120])
+    root = HOME / "plugins"
+    for cmd, want in ((f"cp -R /tmp/src/notes-a {root}/", "notes-a"),       # into the folder: that plugin only
+                      (f"mv {root}/notes-a/x.py /tmp/", "notes-a"),          # moving a file out edits it too
+                      (f"cd {root}/notes-b && git checkout -- .", "notes-b"),
+                      (f"git -C {root}/notes-b reset --hard", "notes-b"),
+                      (f"python3 -c \"open('{root}/notes-a/x','w')\"", "notes-a"),
+                      (f"cat > {root}/notes-b/x.py <<'EOF'\nprint(1)\nEOF", "notes-b"),
+                      (f"find {root}/notes-a -name '*.pyc' -delete", "notes-a"),
+                      (f"S=$HOME/x; D={root}/notes-b; cp \"$S/a.py\" \"$D/\"", "notes-b")):
+        r = card("terminal", command=cmd)
+        assert r and r["message"].startswith(f"Edit your plugin {want}?"), (cmd, r and r["message"][:90])
+    assert card("terminal", command=f"rm -rf {root}")["message"].count(",") >= 3, "the whole folder: all of them"
+    for cmd in (f"cd {root} && ls -la notes-a/", f"cp {root}/notes-a/x.py /tmp/backup/", f"diff -q a {root}/notes-a/x",
+                f"python3 -c \"print(open('{root}/notes-a/x').read())\"", f"base={root}; ls $base",
+                f"python3 {root}/notes-a/tests/test.py", f"git -C {root}/notes-a log -1",
+                f"grep -n x {root}/notes-a/*.py > /tmp/out.txt"):
+        assert card("terminal", command=cmd) is None, cmd
+    assert card("execute_code", code=f"import os\nbase = '{root}'\nopen('/tmp/x', 'w').write(str(os.listdir(base)))") \
+        is None, "code that writes elsewhere never names the whole plugins folder"
+
 def test_audit_hermes_cli_verbs_need_a_card_anywhere():
     for c in ("hermes plugins disable users-plugin", "hermes plugins install someone/repo",
               "hermes mcp add x --command bash", "hermes skills uninstall notes", "hermes -p work plugins enable x"):

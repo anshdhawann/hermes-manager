@@ -52,6 +52,15 @@ def _both(p: str) -> set[Path]:
     return {Path(n), Path(os.path.realpath(n))}
 
 
+def _bases(args: dict, code: str) -> list[str]:
+    """Folders relative words in a command resolve against: workdir, then each ``cd`` target."""
+    bases = [_expand(str(args["workdir"]))] if args.get("workdir") else []
+    for m in _CD.finditer(code):
+        for b in list(bases or [""]):  # a copy: appending to the list being walked never ends
+            bases.append(os.path.join(b, _expand(m.group(1))))
+    return [b for b in bases if os.path.isabs(b)]
+
+
 def touched(tool_name: str, args: dict, guess_home: bool = False) -> set[Path]:
     """Absolute paths a file or shell call may touch, as written (normalised) and with links resolved:
     write_file/patch paths, terminal ``workdir`` and ``cd`` targets, and every path-like word in a command
@@ -62,11 +71,7 @@ def touched(tool_name: str, args: dict, guess_home: bool = False) -> set[Path]:
         bases: list[str] = []
     else:
         code = str(args.get("command") or args.get("code") or "")
-        bases = [_expand(str(args["workdir"]))] if args.get("workdir") else []
-        for m in _CD.finditer(code):
-            for b in list(bases or [""]):  # a copy: appending to the list being walked never ends
-                bases.append(os.path.join(b, _expand(m.group(1))))
-        bases = [b for b in bases if os.path.isabs(b)]
+        bases = _bases(args, code)
         for b in bases:
             out |= _both(b)
         words = _SPLIT.split(code)
@@ -184,19 +189,162 @@ def _plugin_keys(text: str, paths: set[Path]) -> set[str]:
     return {k for k in keys if k not in (".", "..", "*") and (root / k).is_dir()}
 
 
+# ---- which paths a shell or python call writes to -----------------------------------------------
+# Only DESTINATIONS count: `cp plugin/x backup/` reads the plugin, `cd plugins && ls` touches nothing, and a
+# python call that only reads or runs git is not an edit. A plugin named anywhere else in the text is ignored.
+_COPY = {"cp", "mv", "rsync", "ln", "install", "ditto"}          # last argument is the destination
+_TOUCH = {"rm", "rmdir", "unlink", "touch", "truncate", "chmod", "chown", "mkdir", "tee", "shred"}
+_GIT_WRITE = {"apply", "am", "checkout", "restore", "reset", "merge", "pull", "rebase", "cherry-pick", "revert",
+              "stash", "clean", "switch", "rm", "mv", "commit"}
+_PREFIX = {"sudo", "env", "command", "builtin", "nohup", "time", "exec", "xargs", "nice"}
+_PY = re.compile(r"(?:^|/)(?:python[\d.]*|pypy3?)$")
+_CODE_WRITES = re.compile(   # inline python/js that writes files (or shells out to a writing command)
+    r"write_text|write_bytes|\bopen\([^)]*,\s*(?:mode\s*=\s*)?['\"][rbt]*[wax+]|\bshutil\.\w+|\bos\.(?:remove|unlink|"
+    r"rename|replace|rmdir|removedirs|makedirs|mkdir|symlink|link|chmod|truncate)\b|\.(?:unlink|rmdir|rename|"
+    r"touch|mkdir|symlink_to|chmod)\(|\b(?:writeFile|appendFile|rmSync|unlinkSync|renameSync|copyFile|cpSync|mkdirSync)"
+    r"|['\"](?:cp|mv|rm|rsync|ln|tee|touch|truncate|chmod)['\" ]|\bsed\s+-i|\bgit\b[^\n]*\b(?:apply|checkout|reset|pull)\b")
+_ASSIGN = re.compile(r"(?:^|[\s;&|(])(?:export\s+)?([A-Za-z_]\w*)=(\"[^\"]*\"|'[^']*'|[^\s;&|)]*)")
+_HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_]\w*)\1")
+_OPS = set(";&|()<>\n")
+
+
+def _shell_tokens(text: str) -> list[str]:
+    import shlex
+    lex = shlex.shlex(text, posix=True, punctuation_chars=";&|()<>\n")
+    lex.whitespace, lex.whitespace_split, lex.commenters = " \t\r", True, ""
+    try:
+        return list(lex)
+    except ValueError:   # unbalanced quotes: plain words are still better than nothing
+        return re.split(r"[ \t\r]+|(?=[;&|\n])|(?<=[;&|\n])", text)
+
+
+def _split_heredocs(code: str) -> tuple[str, list[str]]:
+    lines, shell, bodies, i = code.split("\n"), [], [], 0
+    while i < len(lines):
+        shell.append(lines[i])
+        for m in _HEREDOC.finditer(lines[i]):
+            body = []
+            i += 1
+            while i < len(lines) and lines[i].strip() != m.group(2):
+                body.append(lines[i]); i += 1
+            bodies.append("\n".join(body))
+        i += 1
+    return "\n".join(shell), bodies
+
+
+def _code_dests(code: str) -> list[str]:
+    # ponytail: code can't be parsed for its real destinations, so every path word in code that writes
+    # counts; the bare plugins folder never does (a `base = ~/.hermes/plugins` would name all ~20 plugins).
+    if not _CODE_WRITES.search(code):
+        return []
+    return [w for w in _SPLIT.split(code) if "/" in w and os.path.basename(os.path.normpath(_expand(w))) != "plugins"]
+
+
+def _segment_dests(seg: list[str], body: Optional[str]) -> list[str]:
+    out, args, i = [], [], 0
+    while i < len(seg):   # pull redirect targets out first
+        t = seg[i]
+        if t and set(t) <= _OPS:
+            if ">" in t and not t.endswith("&") and i + 1 < len(seg):
+                nxt = seg[i + 1]
+                if nxt != "/dev/null" and not nxt.isdigit():
+                    out.append(nxt)
+                i += 2
+                continue
+            if t.startswith("<") and i + 1 < len(seg):
+                i += 2
+                continue
+        else:
+            args.append(t)
+        i += 1
+    while args and (args[0] in _PREFIX or re.match(r"^[A-Za-z_]\w*=", args[0])):
+        args = args[1:]
+        while args and args[0].startswith("-"):   # sudo -u x / xargs -0
+            args = args[1:]
+    if not args:
+        return out
+    cmd, rest = os.path.basename(args[0]), args[1:]
+    files = [a for a in rest if not a.startswith("-")]
+    if cmd in _COPY and files:
+        if "-t" in rest and rest.index("-t") + 1 < len(rest):
+            out.append(rest[rest.index("-t") + 1])
+        else:
+            dest, srcs = files[-1], files[:-1]
+            # dest/<src name>: copying into the plugins folder names the copied plugin, not every plugin
+            out += [os.path.join(dest, os.path.basename(s.rstrip("/"))) for s in srcs] or [dest]
+            if cmd == "mv":
+                out += srcs   # moving a plugin file away edits that plugin too
+    elif cmd in _TOUCH or (cmd == "sed" and any(a.startswith("-i") or a == "--in-place" for a in rest)) \
+            or (cmd == "perl" and any(re.match(r"^-\w*i", a) for a in rest)):
+        out += files
+    elif cmd == "find" and any(a in ("-delete", "-exec", "-execdir") for a in rest):
+        out += [a for a in rest[:next((k for k, a in enumerate(rest) if a.startswith("-")), len(rest))]]
+    elif cmd == "git":
+        where, k = ".", 0
+        while k < len(rest) and rest[k].startswith("-"):
+            if rest[k] == "-C" and k + 1 < len(rest):
+                where = rest[k + 1]; k += 1
+            k += 1
+        if k < len(rest) and rest[k] in _GIT_WRITE:
+            out.append(where)
+    elif _PY.search(cmd) or cmd in ("node", "deno", "bun"):
+        if "-c" in rest or "-e" in rest:
+            flag = "-c" if "-c" in rest else "-e"
+            if rest.index(flag) + 1 < len(rest):
+                out += _code_dests(rest[rest.index(flag) + 1])
+        if body is not None:
+            out += _code_dests(body)
+    elif cmd in ("bash", "sh", "zsh") and body is not None:
+        out += _shell_dests(body)
+    return out
+
+
+def _shell_dests(code: str) -> list[str]:
+    shell, bodies = _split_heredocs(code)
+    out, seg, has_doc = [], [], False
+    for t in _shell_tokens(shell) + [";"]:
+        if t and set(t) <= set(";&|()\n") and t not in ("&>", "&>>"):
+            out += _segment_dests(seg, bodies.pop(0) if has_doc and bodies else None)
+            seg, has_doc = [], False
+            continue
+        has_doc = has_doc or t in ("<<", "<<-")
+        seg.append(t)
+    return out
+
+
+def written(tool_name: str, args: dict) -> tuple[list[str], set[Path]]:
+    """The words a terminal or execute_code call writes to (as written, shell variables filled in from
+    assignments in the same command) and those paths resolved against workdir, ``cd`` targets and the
+    Hermes home."""
+    code = str(args.get("command") or args.get("code") or "")
+    words = _code_dests(code) if tool_name == "execute_code" else _shell_dests(code)
+    env = {m.group(1): _expand(m.group(2)) for m in _ASSIGN.finditer(code)}
+    words = [re.sub(r"\$\{?([A-Za-z_]\w*)\}?", lambda m: env.get(m.group(1), m.group(0)), w) for w in words]
+    words = [_expand(w) for w in words if w and not w.startswith("-") and "://" not in w]
+    bases = _bases(args, code) + [str(common.home())]
+    paths: set[Path] = set()
+    for w in words:
+        if os.path.isabs(w):
+            paths |= _both(w)
+        else:
+            for b in bases:
+                paths |= _both(os.path.join(b, w))
+    return words, paths
+
+
 def edit_card(tool_name: str, args: dict) -> Optional[dict]:
     if tool_name not in ("write_file", "patch", "terminal", "execute_code") or not isinstance(args, dict):
         return None
     from . import ledger
     if tool_name == "write_file":
-        text = str(args.get("path") or "")
+        keys = _plugin_keys(str(args.get("path") or ""), touched(tool_name, args, guess_home=True))
     elif tool_name == "patch":
-        text = " ".join(str(v) for v in args.values())
+        keys = _plugin_keys(" ".join(str(v) for v in args.values()), touched(tool_name, args, guess_home=True))
     else:
-        text = f"{args.get('command') or args.get('code') or ''} {args.get('workdir') or ''}"
-        if not writes(str(args.get("command") or args.get("code") or "")):
+        words, paths = written(tool_name, args)
+        if not words:
             return None
-    keys = _plugin_keys(text, touched(tool_name, args, guess_home=True))
+        keys = _plugin_keys(" ".join(words), paths)
     theirs = sorted(k for k in keys if not ledger.owned("plugin", k))
     live_own = [] if common.trust_own_items() else sorted(
         k for k in keys if ledger.owned("plugin", k) and k in common.enabled_plugins())
