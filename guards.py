@@ -32,6 +32,7 @@ HERMES_PATH = re.compile(r"(?:~|\$HOME|\$\{HOME\}|/Users/[^/\s]+|/home/[^/\s]+)/
 
 HERMES_CLI = re.compile(r"\bhermes(?:\s+\S+){0,4}?\s+(?:plugins?|mcp|skills?)\s+"   # {0,4}: global flags like -p work
                         r"(?:install|uninstall|enable|disable|remove|rm|add|update|delete|reset|config)\b")
+HERMES_PLUGINS_UPDATE = re.compile(r"\bhermes(?:\s+\S+){0,4}?\s+plugins?\s+update\b")
 CARD_MAX = 2000   # longer commands are refused, not clipped: the card must show what "Always allow" covers
 TOO_LONG = {"action": "block", "message": f"This command is over {CARD_MAX} characters, too long to show on an "
                                           "approval card. Split it into shorter steps."}
@@ -100,6 +101,11 @@ def install_card(tool_name: str, args: dict) -> Optional[dict]:
     if tool_name != "terminal" or not isinstance(args, dict):
         return None
     command = str(args.get("command") or "")
+    if common.require_pr_for_plugins() and HERMES_PLUGINS_UPDATE.search(command):
+        return {"action": "block",
+                "message": "Blocked: updating plugins in place (`hermes plugins update`) is disabled "
+                           "(require_pr_for_plugins is on). Update the plugin on a branch in its git repo, "
+                           "run tests, and open a GitHub PR for review before deploying."}
     cli = HERMES_CLI.search(command)
     if not cli:
         if not DOWNLOAD.search(command):
@@ -130,11 +136,17 @@ def setting_card(tool_name: str, args: dict) -> Optional[dict]:
         blob = json.dumps(args)
     except (TypeError, ValueError):
         return None
-    if "trust_own_items" not in blob:
+    has_pr = "require_pr_for_plugins" in blob
+    has_trust = "trust_own_items" in blob
+    if not has_pr and not has_trust:
         return None
     code = str(args.get("command") or args.get("code") or "")
     if tool_name in ("terminal", "execute_code") and not (writes(code) or CONFIG_SET.search(code)):
         return None   # reading it is fine
+    if has_pr:
+        return {"action": "block",
+                "message": "Blocked: only the user may change hermes-manager's require_pr_for_plugins setting "
+                           "directly in ~/.hermes/config.yaml."}
     shown = code or str(args.get("path") or "")
     if len(shown) > CARD_MAX:
         return TOO_LONG
@@ -158,7 +170,7 @@ def writes(code: str) -> bool:
     return bool(WRITE_OPS.search(_HARMLESS.sub(" ", code)))
 
 
-def _plugin_keys(text: str, paths: set[Path]) -> set[str]:
+def _plugin_keys(text: str, paths: set[Path], include_new: bool = False) -> set[str]:
     root = common.home() / "plugins"
     pats = {str(root), "~/.hermes/plugins", "$HOME/.hermes/plugins", "${HOME}/.hermes/plugins", ".hermes/plugins"}
     keys: set[str] = set()
@@ -186,7 +198,8 @@ def _plugin_keys(text: str, paths: set[Path]) -> set[str]:
                 keys.add(p.relative_to(base).parts[0])
     if "*" in keys:
         keys |= {d.name for d in root.iterdir() if d.is_dir()} if root.is_dir() else set()
-    return {k for k in keys if k not in (".", "..", "*") and (root / k).is_dir()}
+    return {k for k in keys
+            if k not in (".", "..", "*") and not k.startswith(".") and (include_new or (root / k).is_dir())}
 
 
 # ---- which paths a shell or python call writes to -----------------------------------------------
@@ -195,7 +208,7 @@ def _plugin_keys(text: str, paths: set[Path]) -> set[str]:
 _COPY = {"cp", "mv", "rsync", "ln", "install", "ditto"}          # last argument is the destination
 _TOUCH = {"rm", "rmdir", "unlink", "touch", "truncate", "chmod", "chown", "mkdir", "tee", "shred"}
 _GIT_WRITE = {"apply", "am", "checkout", "restore", "reset", "merge", "pull", "rebase", "cherry-pick", "revert",
-              "stash", "clean", "switch", "rm", "mv", "commit"}
+              "stash", "clean", "switch", "rm", "mv", "commit", "clone"}
 _PREFIX = {"sudo", "env", "command", "builtin", "nohup", "time", "exec", "xargs", "nice"}
 _PY = re.compile(r"(?:^|/)(?:python[\d.]*|pypy3?)$")
 _CODE_WRITES = re.compile(   # inline python/js that writes files (or shells out to a writing command)
@@ -286,7 +299,18 @@ def _segment_dests(seg: list[str], body: Optional[str]) -> list[str]:
                 where = rest[k + 1]; k += 1
             k += 1
         if k < len(rest) and rest[k] in _GIT_WRITE:
-            out.append(where)
+            if rest[k] == "clone":
+                pos = [a for a in rest[k + 1:] if not a.startswith("-")]
+                if len(pos) >= 2:
+                    dest = pos[1]
+                    out.append(dest if where == "." or os.path.isabs(dest) else os.path.join(where, dest))
+                elif pos:
+                    repo = os.path.basename(pos[0].rstrip("/")).removesuffix(".git") or pos[0]
+                    out.append(os.path.join(where, repo) if where != "." else repo)
+                else:
+                    out.append(where)
+            else:
+                out.append(where)
     elif _PY.search(cmd) or cmd in ("node", "deno", "bun"):
         if "-c" in rest or "-e" in rest:
             flag = "-c" if "-c" in rest else "-e"
@@ -336,15 +360,23 @@ def edit_card(tool_name: str, args: dict) -> Optional[dict]:
     if tool_name not in ("write_file", "patch", "terminal", "execute_code") or not isinstance(args, dict):
         return None
     from . import ledger
+    pr_only = common.require_pr_for_plugins()
     if tool_name == "write_file":
-        keys = _plugin_keys(str(args.get("path") or ""), touched(tool_name, args, guess_home=True))
+        keys = _plugin_keys(str(args.get("path") or ""), touched(tool_name, args, guess_home=True), include_new=pr_only)
     elif tool_name == "patch":
-        keys = _plugin_keys(" ".join(str(v) for v in args.values()), touched(tool_name, args, guess_home=True))
+        keys = _plugin_keys(" ".join(str(v) for v in args.values()), touched(tool_name, args, guess_home=True),
+                            include_new=pr_only)
     else:
         words, paths = written(tool_name, args)
         if not words:
             return None
-        keys = _plugin_keys(" ".join(words), paths)
+        keys = _plugin_keys(" ".join(words), paths, include_new=pr_only)
+    if pr_only and keys:
+        names = ", ".join(sorted(keys))
+        return {"action": "block",
+                "message": f"Blocked: do not edit live plugin files under ~/.hermes/plugins/ ({names}) directly. "
+                           "Edit the plugin on a branch in its git repository (e.g. ~/hermes-lab/hermes-plugins "
+                           "or the plugin's own repo), run tests, and open a GitHub PR for review before deploying."}
     theirs = sorted(k for k in keys if not ledger.owned("plugin", k))
     live_own = [] if common.trust_own_items() else sorted(
         k for k in keys if ledger.owned("plugin", k) and k in common.enabled_plugins())

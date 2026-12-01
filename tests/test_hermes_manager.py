@@ -116,10 +116,33 @@ def J(s):
 def trust(on):
     """plugins.entries.hermes-manager.settings.trust_own_items (None removes it: the default)."""
     entries = CONFIG.setdefault("plugins", {}).setdefault("entries", {})
+    cur = dict((entries.get("hermes-manager") or {}).get("settings") or {})
     if on is None:
-        entries.pop("hermes-manager", None)
+        cur.pop("trust_own_items", None)
     else:
-        entries["hermes-manager"] = {"settings": {"trust_own_items": on}}
+        cur["trust_own_items"] = on
+    if cur:
+        entries["hermes-manager"] = {"settings": cur}
+    else:
+        entries.pop("hermes-manager", None)
+
+
+@contextmanager
+def allow_direct_edits():
+    """Opt into legacy direct-edit / action=create approval cards for tests of that opt-out path."""
+    entries = CONFIG.setdefault("plugins", {}).setdefault("entries", {})
+    prev = copy.deepcopy(entries.get("hermes-manager"))
+    cur = dict((prev or {}).get("settings") or {})
+    cur["require_pr_for_plugins"] = False
+    entries["hermes-manager"] = {"settings": cur}
+    try:
+        yield
+    finally:
+        entries = CONFIG.setdefault("plugins", {}).setdefault("entries", {})
+        if prev is None:
+            entries.pop("hermes-manager", None)
+        else:
+            entries["hermes-manager"] = prev
 
 
 def make_plugin(key, body="def register(ctx):\n    pass\n", manifest=None):
@@ -259,66 +282,68 @@ def test_skills_hermes_creates_are_its_own_no_card():
 
 
 def test_plugin_create_enable_delete_own_without_card_when_trusted():
-    calls.clear()
-    trust(True)
-    out = J(hm._tool({"action": "create", "name": "helper", "description": "Helps"}, session_id="thread"))
-    assert out["ok"] and (HOME / "plugins" / "helper" / "plugin.yaml").exists() and ledger.owned("plugin", "helper")
-    assert "created_by: hermes" in (HOME / "plugins" / "helper" / "plugin.yaml").read_text()
-    PLUGINS.append(("helper", "0.1.0", "Helps", "user", str(HOME / "plugins" / "helper"), "helper"))
-    for a in ("enable", "disable", "delete"):
-        assert hm._pre_tool_call(tool_name="plugin_manager", args={"action": a, "name": "helper"},
-                                 session_id="thread") is None, a
-    assert J(hm._tool({"action": "enable", "name": "helper"}, session_id="thread"))["ok"]
-    assert ("toggle", "helper", True) in calls
-    assert J(hm._tool({"action": "create", "name": "helper"}, session_id="thread"))["ok"] is False
-    out = J(hm._tool({"action": "delete", "name": "helper"}, session_id="thread"))
-    assert out["ok"] and not (HOME / "plugins" / "helper").exists() and Path(out["backup"]).exists()
-    assert not ledger.owned("plugin", "helper")
-    PLUGINS[:] = [p for p in PLUGINS if p[0] != "helper"]
-    trust(None)
+    with allow_direct_edits():
+        calls.clear()
+        trust(True)
+        out = J(hm._tool({"action": "create", "name": "helper", "description": "Helps"}, session_id="thread"))
+        assert out["ok"] and (HOME / "plugins" / "helper" / "plugin.yaml").exists() and ledger.owned("plugin", "helper")
+        assert "created_by: hermes" in (HOME / "plugins" / "helper" / "plugin.yaml").read_text()
+        PLUGINS.append(("helper", "0.1.0", "Helps", "user", str(HOME / "plugins" / "helper"), "helper"))
+        for a in ("enable", "disable", "delete"):
+            assert hm._pre_tool_call(tool_name="plugin_manager", args={"action": a, "name": "helper"},
+                                     session_id="thread") is None, a
+        assert J(hm._tool({"action": "enable", "name": "helper"}, session_id="thread"))["ok"]
+        assert ("toggle", "helper", True) in calls
+        assert J(hm._tool({"action": "create", "name": "helper"}, session_id="thread"))["ok"] is False
+        out = J(hm._tool({"action": "delete", "name": "helper"}, session_id="thread"))
+        assert out["ok"] and not (HOME / "plugins" / "helper").exists() and Path(out["backup"]).exists()
+        assert not ledger.owned("plugin", "helper")
+        PLUGINS[:] = [p for p in PLUGINS if p[0] != "helper"]
+        trust(None)
 
 
 def test_by_default_turning_on_hermes_own_plugin_asks_in_any_chat_and_pins_the_code():
-    trust(None)
-    CONFIG["plugins"]["enabled"] = []
-    out = J(hm._tool({"action": "create", "name": "fresh", "description": "Does a thing"}, session_id="thread"))
-    assert out["ok"], out
-    folder = HOME / "plugins" / "fresh"
-    PLUGINS.append(("fresh", "0.1.0", "Does a thing", "user", str(folder), "fresh"))
-    assert hm._pre_tool_call(tool_name="write_file", args={"path": str(folder / "__init__.py"), "content": "x"}) is None, \
-        "writing a Hermes-made plugin that is still off needs no card"
-    r = hm._pre_tool_call(tool_name="plugin_manager", args={"action": "enable", "name": "fresh"}, session_id="thread")
-    assert r["action"] == "approve", "a card, and not a main-chat block: any chat may ask"
-    assert "Hermes made it: Does a thing" in r["message"] and "__init__.py" in r["message"] and "plugin.yaml" in r["message"]
-    assert r["rule_key"].startswith("plugin-manager:enable:fresh:") and "exact code" in r["message"]
-    (folder / "__init__.py").write_text("def register(ctx):\n    print('changed')\n")
-    r2 = hm._pre_tool_call(tool_name="plugin_manager", args={"action": "enable", "name": "fresh"}, session_id="thread")
-    assert r2["rule_key"] != r["rule_key"], "Always allow never covers code that changed after the card"
-    assert J(hm._tool({"action": "enable", "name": "fresh"}, session_id="thread"))["ok"], \
-        "after the card the tool runs from that chat"
-    r = hm._pre_tool_call(tool_name="write_file", args={"path": str(folder / "__init__.py"), "content": "y"})
-    assert r["action"] == "approve" and "a plugin Hermes made that is turned on" in r["message"]
-    r = hm._pre_tool_call(tool_name="terminal", args={"command": f"sed -i '' s/a/b/ {folder}/__init__.py"})
-    assert r["action"] == "approve"
-    for a in ("disable", "delete"):
-        assert hm._pre_tool_call(tool_name="plugin_manager", args={"action": a, "name": "fresh"},
-                                 session_id="thread") is None, f"{a} of Hermes' own plugin runs no new code: no card"
-    de = J(hm._tool({"action": "delete", "name": "fresh"}, session_id="thread"))
-    assert de["ok"] and de["was_enabled"]
-    PLUGINS[:] = [p for p in PLUGINS if p[0] != "fresh"]
-    r = hm._pre_tool_call(tool_name="plugin_manager", args={"action": "undo", "id": de["change_id"]}, session_id="thread")
-    assert r["action"] == "approve" and "turn it ON again" in r["message"], "undoing the delete turns code on: it asks"
-    J(hm._tool({"action": "undo", "id": de["change_id"]}, session_id="thread"))
-    PLUGINS.append(("fresh", "0.1.0", "Does a thing", "user", str(folder), "fresh"))
-    trust(False)   # anything but a real true counts as off
-    assert hm._pre_tool_call(tool_name="plugin_manager", args={"action": "enable", "name": "fresh"}, session_id="thread")
-    CONFIG["plugins"]["entries"]["hermes-manager"] = {"settings": {"trust_own_items": "yes"}}
-    assert hm._pre_tool_call(tool_name="plugin_manager", args={"action": "enable", "name": "fresh"}, session_id="thread")
-    trust(True)
-    assert hm._pre_tool_call(tool_name="plugin_manager", args={"action": "enable", "name": "fresh"}, session_id="thread") is None
-    trust(None)
-    J(hm._tool({"action": "delete", "name": "fresh"}, session_id="thread"))
-    PLUGINS[:] = [p for p in PLUGINS if p[0] != "fresh"]
+    with allow_direct_edits():
+        trust(None)
+        CONFIG["plugins"]["enabled"] = []
+        out = J(hm._tool({"action": "create", "name": "fresh", "description": "Does a thing"}, session_id="thread"))
+        assert out["ok"], out
+        folder = HOME / "plugins" / "fresh"
+        PLUGINS.append(("fresh", "0.1.0", "Does a thing", "user", str(folder), "fresh"))
+        assert hm._pre_tool_call(tool_name="write_file", args={"path": str(folder / "__init__.py"), "content": "x"}) is None, \
+            "writing a Hermes-made plugin that is still off needs no card"
+        r = hm._pre_tool_call(tool_name="plugin_manager", args={"action": "enable", "name": "fresh"}, session_id="thread")
+        assert r["action"] == "approve", "a card, and not a main-chat block: any chat may ask"
+        assert "Hermes made it: Does a thing" in r["message"] and "__init__.py" in r["message"] and "plugin.yaml" in r["message"]
+        assert r["rule_key"].startswith("plugin-manager:enable:fresh:") and "exact code" in r["message"]
+        (folder / "__init__.py").write_text("def register(ctx):\n    print('changed')\n")
+        r2 = hm._pre_tool_call(tool_name="plugin_manager", args={"action": "enable", "name": "fresh"}, session_id="thread")
+        assert r2["rule_key"] != r["rule_key"], "Always allow never covers code that changed after the card"
+        assert J(hm._tool({"action": "enable", "name": "fresh"}, session_id="thread"))["ok"], \
+            "after the card the tool runs from that chat"
+        r = hm._pre_tool_call(tool_name="write_file", args={"path": str(folder / "__init__.py"), "content": "y"})
+        assert r["action"] == "approve" and "a plugin Hermes made that is turned on" in r["message"]
+        r = hm._pre_tool_call(tool_name="terminal", args={"command": f"sed -i '' s/a/b/ {folder}/__init__.py"})
+        assert r["action"] == "approve"
+        for a in ("disable", "delete"):
+            assert hm._pre_tool_call(tool_name="plugin_manager", args={"action": a, "name": "fresh"},
+                                     session_id="thread") is None, f"{a} of Hermes' own plugin runs no new code: no card"
+        de = J(hm._tool({"action": "delete", "name": "fresh"}, session_id="thread"))
+        assert de["ok"] and de["was_enabled"]
+        PLUGINS[:] = [p for p in PLUGINS if p[0] != "fresh"]
+        r = hm._pre_tool_call(tool_name="plugin_manager", args={"action": "undo", "id": de["change_id"]}, session_id="thread")
+        assert r["action"] == "approve" and "turn it ON again" in r["message"], "undoing the delete turns code on: it asks"
+        J(hm._tool({"action": "undo", "id": de["change_id"]}, session_id="thread"))
+        PLUGINS.append(("fresh", "0.1.0", "Does a thing", "user", str(folder), "fresh"))
+        trust(False)   # anything but a real true counts as off
+        assert hm._pre_tool_call(tool_name="plugin_manager", args={"action": "enable", "name": "fresh"}, session_id="thread")
+        trust("yes")
+        assert hm._pre_tool_call(tool_name="plugin_manager", args={"action": "enable", "name": "fresh"}, session_id="thread")
+        trust(True)
+        assert hm._pre_tool_call(tool_name="plugin_manager", args={"action": "enable", "name": "fresh"}, session_id="thread") is None
+        trust(None)
+        J(hm._tool({"action": "delete", "name": "fresh"}, session_id="thread"))
+        PLUGINS[:] = [p for p in PLUGINS if p[0] != "fresh"]
 
 
 def test_changing_the_trust_setting_by_hand_asks():
@@ -427,30 +452,31 @@ def test_installing_code_into_hermes_needs_a_card_elsewhere_not():
 
 
 def test_editing_the_users_plugin_needs_a_card_hermes_own_does_not():
-    make_plugin("users-plugin")
-    make_plugin("hermes-own"); ledger.add("plugin", "hermes-own")
-    p = str(HOME / "plugins" / "users-plugin" / "__init__.py")
-    r = hm._pre_tool_call(tool_name="write_file", args={"path": p, "content": "x"})
-    assert r["action"] == "approve" and r["rule_key"].startswith("hermes-manager:edit:users-plugin:")
-    assert "Always allow covers only this file" in r["message"]
-    other = hm._pre_tool_call(tool_name="write_file", args={"path": p.replace("__init__", "other"), "content": "x"})
-    assert other["rule_key"] != r["rule_key"], "Always allow on one file never covers another file"
-    same = hm._pre_tool_call(tool_name="patch", args={"path": p, "old_string": "a", "new_string": "b"})
-    assert same["rule_key"] == r["rule_key"], "the key is the resolved file, whichever file tool edits it"
-    r = hm._pre_tool_call(tool_name="patch", args={"path": "~/.hermes/plugins/users-plugin/__init__.py", "old_string": "a"})
-    assert r["action"] == "approve"
-    r = hm._pre_tool_call(tool_name="terminal", args={"command": "sed -i '' s/a/b/ ~/.hermes/plugins/users-plugin/x.py"})
-    assert r["action"] == "approve" and "only this exact command" in r["message"]
-    assert hm._pre_tool_call(tool_name="terminal", args={"command": "cat ~/.hermes/plugins/users-plugin/x.py"}) is None
-    assert hm._pre_tool_call(tool_name="write_file",
-                             args={"path": str(HOME / "plugins" / "hermes-own" / "a.py"), "content": "x"}) is None
-    assert hm._pre_tool_call(tool_name="write_file", args={"path": "/tmp/notes.md",
-                             "content": "see ~/.hermes/plugins/users-plugin"}) is None, "content mentions don't count"
-    real = HOME / "elsewhere" / "linked-src"
-    real.mkdir(parents=True)
-    (HOME / "plugins" / "linked").symlink_to(real)
-    r = hm._pre_tool_call(tool_name="write_file", args={"path": str(real / "__init__.py"), "content": "x"})
-    assert r and r["rule_key"].startswith("hermes-manager:edit:linked:"), "editing a symlinked plugin via its real path asks"
+    with allow_direct_edits():
+        make_plugin("users-plugin")
+        make_plugin("hermes-own"); ledger.add("plugin", "hermes-own")
+        p = str(HOME / "plugins" / "users-plugin" / "__init__.py")
+        r = hm._pre_tool_call(tool_name="write_file", args={"path": p, "content": "x"})
+        assert r["action"] == "approve" and r["rule_key"].startswith("hermes-manager:edit:users-plugin:")
+        assert "Always allow covers only this file" in r["message"]
+        other = hm._pre_tool_call(tool_name="write_file", args={"path": p.replace("__init__", "other"), "content": "x"})
+        assert other["rule_key"] != r["rule_key"], "Always allow on one file never covers another file"
+        same = hm._pre_tool_call(tool_name="patch", args={"path": p, "old_string": "a", "new_string": "b"})
+        assert same["rule_key"] == r["rule_key"], "the key is the resolved file, whichever file tool edits it"
+        r = hm._pre_tool_call(tool_name="patch", args={"path": "~/.hermes/plugins/users-plugin/__init__.py", "old_string": "a"})
+        assert r["action"] == "approve"
+        r = hm._pre_tool_call(tool_name="terminal", args={"command": "sed -i '' s/a/b/ ~/.hermes/plugins/users-plugin/x.py"})
+        assert r["action"] == "approve" and "only this exact command" in r["message"]
+        assert hm._pre_tool_call(tool_name="terminal", args={"command": "cat ~/.hermes/plugins/users-plugin/x.py"}) is None
+        assert hm._pre_tool_call(tool_name="write_file",
+                                 args={"path": str(HOME / "plugins" / "hermes-own" / "a.py"), "content": "x"}) is None
+        assert hm._pre_tool_call(tool_name="write_file", args={"path": "/tmp/notes.md",
+                                 "content": "see ~/.hermes/plugins/users-plugin"}) is None, "content mentions don't count"
+        real = HOME / "elsewhere" / "linked-src"
+        real.mkdir(parents=True)
+        (HOME / "plugins" / "linked").symlink_to(real)
+        r = hm._pre_tool_call(tool_name="write_file", args={"path": str(real / "__init__.py"), "content": "x"})
+        assert r and r["rule_key"].startswith("hermes-manager:edit:linked:"), "editing a symlinked plugin via its real path asks"
 
 
 def test_busy_check_still_guards_reloads():
@@ -540,82 +566,84 @@ def test_mcp_add_refused_for_users_server_is_not_hermes_and_cannot_be_removed():
 def test_undo_pairs_plugins_create_enable_delete_restore_rename():
     calls.clear()
     CONFIG["plugins"] = {"enabled": []}
-    trust(True)
-    cr = J(hm._tool({"action": "create", "name": "undo-me"}, session_id="thread"))
-    folder = HOME / "plugins" / "undo-me"
-    PLUGINS.append(("undo-me", "0.1.0", "x", "user", str(folder), "undo-me"))
-    en = J(hm._tool({"action": "enable", "name": "undo-me"}, session_id="thread"))
-    assert undo(en["change_id"], "thread")["ok"] and "undo-me" not in CONFIG["plugins"]["enabled"]
-    J(hm._tool({"action": "enable", "name": "undo-me"}, session_id="thread"))
-    de = J(hm._tool({"action": "delete", "name": "undo-me"}, session_id="thread"))
-    assert de["ok"] and de["was_enabled"] and not folder.exists()
-    PLUGINS[:] = [p for p in PLUGINS if p[0] != "undo-me"]
-    calls.clear()
-    u = undo(de["change_id"], "thread")   # restore: folder back, Hermes' again, turned back on
-    assert u["ok"] and (folder / "plugin.yaml").exists() and ledger.owned("plugin", "undo-me"), u
-    assert ("toggle", "undo-me", True) in calls and "undo-me" in CONFIG["plugins"]["enabled"]
-    PLUGINS.append(("undo-me", "0.1.0", "x", "user", str(folder), "undo-me"))
-    u = undo(cr["change_id"], "thread")   # undo the create = delete it
-    assert u["ok"] and not folder.exists() and not ledger.owned("plugin", "undo-me"), u
-    PLUGINS[:] = [p for p in PLUGINS if p[0] != "undo-me"]
+    with allow_direct_edits():
+        trust(True)
+        cr = J(hm._tool({"action": "create", "name": "undo-me"}, session_id="thread"))
+        folder = HOME / "plugins" / "undo-me"
+        PLUGINS.append(("undo-me", "0.1.0", "x", "user", str(folder), "undo-me"))
+        en = J(hm._tool({"action": "enable", "name": "undo-me"}, session_id="thread"))
+        assert undo(en["change_id"], "thread")["ok"] and "undo-me" not in CONFIG["plugins"]["enabled"]
+        J(hm._tool({"action": "enable", "name": "undo-me"}, session_id="thread"))
+        de = J(hm._tool({"action": "delete", "name": "undo-me"}, session_id="thread"))
+        assert de["ok"] and de["was_enabled"] and not folder.exists()
+        PLUGINS[:] = [p for p in PLUGINS if p[0] != "undo-me"]
+        calls.clear()
+        u = undo(de["change_id"], "thread")   # restore: folder back, Hermes' again, turned back on
+        assert u["ok"] and (folder / "plugin.yaml").exists() and ledger.owned("plugin", "undo-me"), u
+        assert ("toggle", "undo-me", True) in calls and "undo-me" in CONFIG["plugins"]["enabled"]
+        PLUGINS.append(("undo-me", "0.1.0", "x", "user", str(folder), "undo-me"))
+        u = undo(cr["change_id"], "thread")   # undo the create = delete it
+        assert u["ok"] and not folder.exists() and not ledger.owned("plugin", "undo-me"), u
+        PLUGINS[:] = [p for p in PLUGINS if p[0] != "undo-me"]
 
-    make_plugin("rn")
-    rn = J(hm._tool({"action": "rename", "name": "rn", "new_name": "rn-two"}, session_id="main"))
-    assert rn["ok"] and (HOME / "plugins" / "rn-two").exists()
-    PLUGINS[:] = [p for p in PLUGINS if p[0] != "rn"] + [("rn-two", "1", "x", "user", str(HOME / "plugins" / "rn-two"), "rn-two")]
-    u = undo(rn["change_id"])
-    assert u["ok"] and (HOME / "plugins" / "rn").exists() and not (HOME / "plugins" / "rn-two").exists(), u
-    PLUGINS[:] = [p for p in PLUGINS if p[0] != "rn-two"] + [("rn", "1", "x", "user", str(HOME / "plugins" / "rn"), "rn")]
-    rl = J(hm._tool({"action": "reload", "now": True}, session_id="main"))
-    assert "has no undo" in undo(rl["change_id"])["error"]
-    trust(None)
+        make_plugin("rn")
+        rn = J(hm._tool({"action": "rename", "name": "rn", "new_name": "rn-two"}, session_id="main"))
+        assert rn["ok"] and (HOME / "plugins" / "rn-two").exists()
+        PLUGINS[:] = [p for p in PLUGINS if p[0] != "rn"] + [("rn-two", "1", "x", "user", str(HOME / "plugins" / "rn-two"), "rn-two")]
+        u = undo(rn["change_id"])
+        assert u["ok"] and (HOME / "plugins" / "rn").exists() and not (HOME / "plugins" / "rn-two").exists(), u
+        PLUGINS[:] = [p for p in PLUGINS if p[0] != "rn-two"] + [("rn", "1", "x", "user", str(HOME / "plugins" / "rn"), "rn")]
+        rl = J(hm._tool({"action": "reload", "now": True}, session_id="main"))
+        assert "has no undo" in undo(rl["change_id"])["error"]
+        trust(None)
 
 
 def test_undo_cards_follow_the_same_rules():
-    CONFIG["skills"] = {"disabled": []}
-    trust(True)
-    sk = J(skill_manager.tool({"action": "disable", "name": "notes"}, session_id="main"))
-    a = {"action": "undo", "id": sk["change_id"]}
-    r = hm._pre_tool_call(tool_name="plugin_manager", args=a, session_id="main")
-    assert r["action"] == "approve" and r["rule_key"] == f"hermes-manager:undo:{sk['change_id']}", r
-    assert r["message"].startswith(f"Undo change {sk['change_id']}") and "Turn ON the skill 'notes'" in r["message"]
-    assert hm._pre_tool_call(tool_name="plugin_manager", args=a, session_id="thread")["action"] == "block"
-    assert "main chat" in undo(sk["change_id"], "thread")["error"], "the handler refuses outside main too"
+    with allow_direct_edits():
+        CONFIG["skills"] = {"disabled": []}
+        trust(True)
+        sk = J(skill_manager.tool({"action": "disable", "name": "notes"}, session_id="main"))
+        a = {"action": "undo", "id": sk["change_id"]}
+        r = hm._pre_tool_call(tool_name="plugin_manager", args=a, session_id="main")
+        assert r["action"] == "approve" and r["rule_key"] == f"hermes-manager:undo:{sk['change_id']}", r
+        assert r["message"].startswith(f"Undo change {sk['change_id']}") and "Turn ON the skill 'notes'" in r["message"]
+        assert hm._pre_tool_call(tool_name="plugin_manager", args=a, session_id="thread")["action"] == "block"
+        assert "main chat" in undo(sk["change_id"], "thread")["error"], "the handler refuses outside main too"
 
-    own = J(hm._tool({"action": "create", "name": "own-undo"}, session_id="thread"))
-    assert hm._pre_tool_call(tool_name="plugin_manager", args={"action": "undo", "id": own["change_id"]},
-                             session_id="thread") is None, "undoing Hermes' own create needs no card"
+        own = J(hm._tool({"action": "create", "name": "own-undo"}, session_id="thread"))
+        assert hm._pre_tool_call(tool_name="plugin_manager", args={"action": "undo", "id": own["change_id"]},
+                                 session_id="thread") is None, "undoing Hermes' own create needs no card"
 
-    make_plugin("own-rn"); ledger.add("plugin", "own-rn")
-    rn = J(hm._tool({"action": "rename", "name": "own-rn", "new_name": "own-rn-2"}, session_id="main"))
-    PLUGINS[:] = [p for p in PLUGINS if p[0] != "own-rn"] + [("own-rn-2", "1", "x", "user", str(HOME / "plugins" / "own-rn-2"), "own-rn-2")]
-    r = hm._pre_tool_call(tool_name="plugin_manager", args={"action": "undo", "id": rn["change_id"]}, session_id="main")
-    assert r["action"] == "approve" and "Rename the plugin 'own-rn-2' to 'own-rn'" in r["message"], r
-    assert hm._pre_tool_call(tool_name="plugin_manager", args={"action": "undo", "id": rn["change_id"]},
-                             session_id="thread")["action"] == "block", "an undo rename always asks"
+        make_plugin("own-rn"); ledger.add("plugin", "own-rn")
+        rn = J(hm._tool({"action": "rename", "name": "own-rn", "new_name": "own-rn-2"}, session_id="main"))
+        PLUGINS[:] = [p for p in PLUGINS if p[0] != "own-rn"] + [("own-rn-2", "1", "x", "user", str(HOME / "plugins" / "own-rn-2"), "own-rn-2")]
+        r = hm._pre_tool_call(tool_name="plugin_manager", args={"action": "undo", "id": rn["change_id"]}, session_id="main")
+        assert r["action"] == "approve" and "Rename the plugin 'own-rn-2' to 'own-rn'" in r["message"], r
+        assert hm._pre_tool_call(tool_name="plugin_manager", args={"action": "undo", "id": rn["change_id"]},
+                                 session_id="thread")["action"] == "block", "an undo rename always asks"
 
-    # no id: the card pins the change it showed, so a newer change can't be undone in its place
-    CONFIG["skills"] = {"disabled": []}   # notes is still off from the card above; turn it back on first
-    late = J(skill_manager.tool({"action": "disable", "name": "notes"}, session_id="main"))
-    r = hm._pre_tool_call(tool_name="plugin_manager", args={"action": "undo"}, session_id="main")
-    assert late["change_id"] in r["message"]
-    PLUGINS.append(("own-undo", "0.1.0", "x", "user", str(HOME / "plugins" / "own-undo"), "own-undo"))
-    newer = J(hm._tool({"action": "enable", "name": "own-undo"}, session_id="main"))
-    u = J(hm._tool({"action": "undo"}, session_id="main"))
-    assert u["ok"] and u["undid"] == late["change_id"] and CONFIG["skills"]["disabled"] == [], u
+        # no id: the card pins the change it showed, so a newer change can't be undone in its place
+        CONFIG["skills"] = {"disabled": []}   # notes is still off from the card above; turn it back on first
+        late = J(skill_manager.tool({"action": "disable", "name": "notes"}, session_id="main"))
+        r = hm._pre_tool_call(tool_name="plugin_manager", args={"action": "undo"}, session_id="main")
+        assert late["change_id"] in r["message"]
+        PLUGINS.append(("own-undo", "0.1.0", "x", "user", str(HOME / "plugins" / "own-undo"), "own-undo"))
+        newer = J(hm._tool({"action": "enable", "name": "own-undo"}, session_id="main"))
+        u = J(hm._tool({"action": "undo"}, session_id="main"))
+        assert u["ok"] and u["undid"] == late["change_id"] and CONFIG["skills"]["disabled"] == [], u
 
-    text = asyncio.run(hm._undo_slash(""))   # the user typed it: no card, newest first
-    assert text.startswith(f"Undid {newer['change_id']}"), text
-    assert "No change with id" in asyncio.run(hm._undo_slash("nope1234"))
-    log_text = asyncio.run(hm._log_slash(""))
-    assert newer["change_id"] in log_text and "[undone]" in log_text and "(undo of " in log_text
-    f = ledger.folder() / "changes.jsonl"
-    f.rename(f.with_suffix(".bak"))
-    try:
-        assert asyncio.run(hm._undo_slash("")) == "Nothing to undo."
-    finally:
-        f.with_suffix(".bak").rename(f)
-    trust(None)
+        text = asyncio.run(hm._undo_slash(""))   # the user typed it: no card, newest first
+        assert text.startswith(f"Undid {newer['change_id']}"), text
+        assert "No change with id" in asyncio.run(hm._undo_slash("nope1234"))
+        log_text = asyncio.run(hm._log_slash(""))
+        assert newer["change_id"] in log_text and "[undone]" in log_text and "(undo of " in log_text
+        f = ledger.folder() / "changes.jsonl"
+        f.rename(f.with_suffix(".bak"))
+        try:
+            assert asyncio.run(hm._undo_slash("")) == "Nothing to undo."
+        finally:
+            f.with_suffix(".bak").rename(f)
+        trust(None)
 
 
 def test_login_returns_the_link_or_a_clear_reason():
@@ -665,58 +693,60 @@ def test_audit_ledger_guard_resolves_workdir_cd_and_dot_paths():
 
 
 def test_audit_plugin_edit_card_resolves_workdir_cd_dot_and_real_paths():
-    make_plugin("users-plugin")
-    root = HOME / "plugins"
-    for args in ({"command": "echo x >> users-plugin/x.py", "workdir": str(root)},
-                 {"command": f"cd {root}/users-plugin && echo x > x.py"},
-                 {"command": f"echo x > {HOME}/./plugins//users-plugin/x.py"},
-                 {"command": "echo x > $HERMES_HOME/plugins/users-plugin/x.py"},
-                 {"command": f"echo x > {root.resolve()}/users-plugin/x.py"}):
-        r = card("terminal", **args)
-        assert r and r["action"] == "approve" and "users-plugin" in r["rule_key"], args
-    r = card("write_file", path=f"{HOME}/./plugins/users-plugin/__init__.py", content="x")
-    assert r["action"] == "approve" and "users-plugin" in r["rule_key"]
-    r = card("patch", mode="patch", patch=f"*** Begin Patch\n*** Update File: {root}/users-plugin/x.py\n@@\n-a\n+b\n")
-    assert r["action"] == "approve", "V4A patch text names the file"
-    assert card("terminal", command="ls users-plugin 2>&1 | head", workdir=str(root)) is None, "2>&1 is not a write"
-    assert card("terminal", command="grep -r x . 2>/dev/null", workdir=str(root)) is None, "2>/dev/null is not a write"
+    with allow_direct_edits():
+        make_plugin("users-plugin")
+        root = HOME / "plugins"
+        for args in ({"command": "echo x >> users-plugin/x.py", "workdir": str(root)},
+                     {"command": f"cd {root}/users-plugin && echo x > x.py"},
+                     {"command": f"echo x > {HOME}/./plugins//users-plugin/x.py"},
+                     {"command": "echo x > $HERMES_HOME/plugins/users-plugin/x.py"},
+                     {"command": f"echo x > {root.resolve()}/users-plugin/x.py"}):
+            r = card("terminal", **args)
+            assert r and r["action"] == "approve" and "users-plugin" in r["rule_key"], args
+        r = card("write_file", path=f"{HOME}/./plugins/users-plugin/__init__.py", content="x")
+        assert r["action"] == "approve" and "users-plugin" in r["rule_key"]
+        r = card("patch", mode="patch", patch=f"*** Begin Patch\n*** Update File: {root}/users-plugin/x.py\n@@\n-a\n+b\n")
+        assert r["action"] == "approve", "V4A patch text names the file"
+        assert card("terminal", command="ls users-plugin 2>&1 | head", workdir=str(root)) is None, "2>&1 is not a write"
+        assert card("terminal", command="grep -r x . 2>/dev/null", workdir=str(root)) is None, "2>/dev/null is not a write"
 
 
 
 def test_edit_card_counts_only_destinations_and_names_only_plugins_written_to():
     """Every edit card raised live on 2026-11-24 (tests/edit_card_cases.json, paths moved into the test home):
     reading, backing up, diffing or listing a plugin never asks; writing into one does, naming only that one."""
-    for k in ("gate-installs", "hermes-manager", "tasks", "routines", "main-threads", "voice-dictionary",
-              "antigravity-acp", "notes-a", "notes-b"):
-        make_plugin(k)
-    cases = json.loads((ROOT / "tests" / "edit_card_cases.json").read_text().replace("HERMES_HOME_X", str(HOME)))
-    for c in cases:
-        r = card(c["tool"], **c["args"])
-        if c["card"]:
-            assert r and r["action"] == "approve", c["msg"]
-            named = r["message"].split("?")[0]
-            assert named.count(",") == 0 and ("antigravity-acp" in named or "voice-dictionary" in named), (c["msg"], named)
-        else:
-            assert r is None, (c["msg"], r and r["message"][:120])
-    root = HOME / "plugins"
-    for cmd, want in ((f"cp -R /tmp/src/notes-a {root}/", "notes-a"),       # into the folder: that plugin only
-                      (f"mv {root}/notes-a/x.py /tmp/", "notes-a"),          # moving a file out edits it too
-                      (f"cd {root}/notes-b && git checkout -- .", "notes-b"),
-                      (f"git -C {root}/notes-b reset --hard", "notes-b"),
-                      (f"python3 -c \"open('{root}/notes-a/x','w')\"", "notes-a"),
-                      (f"cat > {root}/notes-b/x.py <<'EOF'\nprint(1)\nEOF", "notes-b"),
-                      (f"find {root}/notes-a -name '*.pyc' -delete", "notes-a"),
-                      (f"S=$HOME/x; D={root}/notes-b; cp \"$S/a.py\" \"$D/\"", "notes-b")):
-        r = card("terminal", command=cmd)
-        assert r and r["message"].startswith(f"Edit your plugin {want}?"), (cmd, r and r["message"][:90])
-    assert card("terminal", command=f"rm -rf {root}")["message"].count(",") >= 3, "the whole folder: all of them"
-    for cmd in (f"cd {root} && ls -la notes-a/", f"cp {root}/notes-a/x.py /tmp/backup/", f"diff -q a {root}/notes-a/x",
-                f"python3 -c \"print(open('{root}/notes-a/x').read())\"", f"base={root}; ls $base",
-                f"python3 {root}/notes-a/tests/test.py", f"git -C {root}/notes-a log -1",
-                f"grep -n x {root}/notes-a/*.py > /tmp/out.txt"):
-        assert card("terminal", command=cmd) is None, cmd
-    assert card("execute_code", code=f"import os\nbase = '{root}'\nopen('/tmp/x', 'w').write(str(os.listdir(base)))") \
-        is None, "code that writes elsewhere never names the whole plugins folder"
+    with allow_direct_edits():
+        for k in ("gate-installs", "hermes-manager", "tasks", "routines", "main-threads", "voice-dictionary",
+                  "antigravity-acp", "notes-a", "notes-b"):
+            make_plugin(k)
+        cases = json.loads((ROOT / "tests" / "edit_card_cases.json").read_text().replace("HERMES_HOME_X", str(HOME)))
+        for c in cases:
+            r = card(c["tool"], **c["args"])
+            if c["card"]:
+                assert r and r["action"] == "approve", c["msg"]
+                named = r["message"].split("?")[0]
+                assert named.count(",") == 0 and ("antigravity-acp" in named or "voice-dictionary" in named), (c["msg"], named)
+            else:
+                assert r is None, (c["msg"], r and r["message"][:120])
+        root = HOME / "plugins"
+        for cmd, want in ((f"cp -R /tmp/src/notes-a {root}/", "notes-a"),       # into the folder: that plugin only
+                          (f"mv {root}/notes-a/x.py /tmp/", "notes-a"),          # moving a file out edits it too
+                          (f"cd {root}/notes-b && git checkout -- .", "notes-b"),
+                          (f"git -C {root}/notes-b reset --hard", "notes-b"),
+                          (f"python3 -c \"open('{root}/notes-a/x','w')\"", "notes-a"),
+                          (f"cat > {root}/notes-b/x.py <<'EOF'\nprint(1)\nEOF", "notes-b"),
+                          (f"find {root}/notes-a -name '*.pyc' -delete", "notes-a"),
+                          (f"S=$HOME/x; D={root}/notes-b; cp \"$S/a.py\" \"$D/\"", "notes-b")):
+            r = card("terminal", command=cmd)
+            assert r and r["message"].startswith(f"Edit your plugin {want}?"), (cmd, r and r["message"][:90])
+        assert card("terminal", command=f"rm -rf {root}")["message"].count(",") >= 3, "the whole folder: all of them"
+        for cmd in (f"cd {root} && ls -la notes-a/", f"cp {root}/notes-a/x.py /tmp/backup/", f"diff -q a {root}/notes-a/x",
+                    f"python3 -c \"print(open('{root}/notes-a/x').read())\"", f"base={root}; ls $base",
+                    f"python3 {root}/notes-a/tests/test.py", f"git -C {root}/notes-a log -1",
+                    f"grep -n x {root}/notes-a/*.py > /tmp/out.txt"):
+            assert card("terminal", command=cmd) is None, cmd
+        assert card("execute_code", code=f"import os\nbase = '{root}'\nopen('/tmp/x', 'w').write(str(os.listdir(base)))") \
+            is None, "code that writes elsewhere never names the whole plugins folder"
 
 def test_audit_hermes_cli_verbs_need_a_card_anywhere():
     for c in ("hermes plugins disable users-plugin", "hermes plugins install someone/repo",
@@ -731,8 +761,9 @@ def test_audit_npx_uvx_and_resolved_hermes_paths_need_the_install_card():
     r = card("terminal", command="npx -y some-pkg", workdir=str(HOME))
     assert r["action"] == "approve" and r["rule_key"].startswith("hermes-manager:install:")
     assert card("terminal", command="uvx some-tool", workdir=str(HOME / "plugins"))["action"] == "approve"
-    r = card("terminal", command='cd "$HERMES_HOME/plugins" && git clone https://x/y')
-    assert r["action"] == "approve" and "git clone" in r["message"]
+    with allow_direct_edits():
+        r = card("terminal", command='cd "$HERMES_HOME/plugins" && git clone https://x/y')
+        assert r["action"] == "approve" and "git clone" in r["message"]
     assert card("terminal", command="npx -y some-pkg", workdir="/tmp") is None, "other folders are untouched"
     assert card("terminal", command="npm install ./foo", workdir="/tmp") is None
 
@@ -803,11 +834,12 @@ def test_audit_ownership_goes_stale_when_the_item_is_replaced():
 
 
 def test_audit_description_with_backslash_makes_valid_python():
-    out = J(hm._tool({"action": "create", "name": "slashy", "description": 'ends in a backslash \\'}, session_id="thread"))
-    assert out["ok"], out
-    compile((HOME / "plugins" / "slashy" / "__init__.py").read_text(), "slashy", "exec")
-    import yaml
-    assert yaml.safe_load((HOME / "plugins" / "slashy" / "plugin.yaml").read_text())["name"] == "slashy"
+    with allow_direct_edits():
+        out = J(hm._tool({"action": "create", "name": "slashy", "description": 'ends in a backslash \\'}, session_id="thread"))
+        assert out["ok"], out
+        compile((HOME / "plugins" / "slashy" / "__init__.py").read_text(), "slashy", "exec")
+        import yaml
+        assert yaml.safe_load((HOME / "plugins" / "slashy" / "plugin.yaml").read_text())["name"] == "slashy"
 
 
 def test_two_cds_in_one_command_do_not_hang():
@@ -876,6 +908,105 @@ def test_cli_reload_exits_busy_when_locked():
             raise AssertionError("no exit")
     finally:
         dl.release(force=True)
+
+
+def test_pr_first_default_blocks_live_plugin_edits_every_way():
+    make_plugin("outbound-check")
+    make_plugin("hermes-own"); ledger.add("plugin", "hermes-own")
+    real = HOME / "elsewhere" / "linked-repo"
+    real.mkdir(parents=True, exist_ok=True)
+    if not (HOME / "plugins" / "linked-pr").exists():
+        (HOME / "plugins" / "linked-pr").symlink_to(real)
+    root = HOME / "plugins"
+    trust(True)
+    try:
+        # 1. File tools (including V4A patch, Hermes-owned plugin even with trust_own_items=True,
+        # symlinked plugin real path, and a brand-new plugin path under ~/.hermes/plugins/).
+        for t, args in (
+            ("write_file", {"path": str(root / "outbound-check" / "card_gate.py"), "content": "x"}),
+            ("patch", {"path": str(root / "outbound-check" / "card_gate.py"), "old_string": "a", "new_string": "b"}),
+            ("patch", {"mode": "patch", "patch": f"*** Begin Patch\n*** Update File: {root}/outbound-check/card_gate.py\n@@\n-a\n+b\n"}),
+            ("write_file", {"path": str(root / "hermes-own" / "__init__.py"), "content": "x"}),
+            ("write_file", {"path": str(real / "__init__.py"), "content": "x"}),
+            ("write_file", {"path": str(root / "brand-new" / "__init__.py"), "content": "x"}),
+        ):
+            r = hm._pre_tool_call(tool_name=t, args=args, session_id="main")
+            assert r and r["action"] == "block", (t, args, r)
+
+        # 2. Shell / code execution writes (sed, cp, rsync, echo >, python3 -c, git checkout, git clone, execute_code).
+        for t, args in (
+            ("terminal", {"command": f"sed -i '' s/a/b/ {root}/outbound-check/card_gate.py"}),
+            ("terminal", {"command": f"cp /tmp/x.py {root}/outbound-check/card_gate.py"}),
+            ("terminal", {"command": f"rsync -a /tmp/new-plugin {root}/"}),
+            ("terminal", {"command": f"echo x >> {root}/outbound-check/card_gate.py"}),
+            ("terminal", {"command": f"python3 -c \"open('{root}/outbound-check/card_gate.py','w')\""}),
+            ("terminal", {"command": f"git -C {root}/outbound-check checkout -- ."}),
+            ("terminal", {"command": f"git clone https://example.com/org/plug.git {root}/cloned-plug"}),
+            ("terminal", {"command": 'cd "$HERMES_HOME/plugins" && git clone https://x/y'}),
+            ("execute_code", {"code": f"open('{root}/outbound-check/card_gate.py', 'w').write('x')"}),
+        ):
+            r = hm._pre_tool_call(tool_name=t, args=args, session_id="main")
+            assert r and r["action"] == "block", (t, args, r)
+
+        # 3. Batched tool_call wrapping a live plugin patch must be blocked too.
+        batched = hm._pre_tool_call(
+            tool_name="tool_call",
+            args={"calls": [
+                {"name": "terminal", "arguments": {"command": f"ls {root}/outbound-check"}},
+                {"name": "patch", "arguments": json.dumps({"path": str(root / "outbound-check" / "card_gate.py"), "old_string": "a", "new_string": "b"})},
+            ]},
+            session_id="main",
+        )
+        assert batched and batched["action"] == "block" and "outbound-check" in batched["message"], batched
+    finally:
+        trust(None)
+
+
+def test_pr_first_allows_reads_backups_and_repo_worktree_edits():
+    make_plugin("outbound-check")
+    root = HOME / "plugins"
+    worktree = HOME / "code" / "hermes-plugins" / "outbound-check"
+    worktree.mkdir(parents=True, exist_ok=True)
+    for t, args in (
+        ("terminal", {"command": f"cat {root}/outbound-check/card_gate.py"}),
+        ("terminal", {"command": f"ls -la {root}/outbound-check"}),
+        ("terminal", {"command": f"diff -ru {worktree} {root}/outbound-check"}),
+        ("terminal", {"command": f"python3 {root}/outbound-check/tests/test_card_gate.py"}),
+        ("terminal", {"command": f"cp {root}/outbound-check/card_gate.py /tmp/backup/"}),
+        ("write_file", {"path": str(worktree / "card_gate.py"), "content": "x"}),
+        ("patch", {"path": str(worktree / "card_gate.py"), "old_string": "a", "new_string": "b"}),
+        ("terminal", {"command": f"git -C {worktree.parent} status"}),
+    ):
+        assert hm._pre_tool_call(tool_name=t, args=args, session_id="main") is None, (t, args)
+
+
+def test_pr_first_blocks_create_and_cli_update_and_setting_tamper():
+    # action=create blocked at both pre_tool_call and _tool defense-in-depth.
+    r = hm._pre_tool_call(tool_name="plugin_manager", args={"action": "create", "name": "live-new"}, session_id="main")
+    assert r and r["action"] == "block", r
+    out = J(hm._tool({"action": "create", "name": "live-new"}, session_id="main"))
+    assert out["ok"] is False and "require_pr_for_plugins" in out["error"]
+    assert not (HOME / "plugins" / "live-new").exists()
+
+    # hermes plugins update is blocked by default; pip install into venv stays an approval card.
+    upd = hm._pre_tool_call(tool_name="terminal", args={"command": "hermes plugins update outbound-check"}, session_id="main")
+    assert upd and upd["action"] == "block", upd
+    pip_card = hm._pre_tool_call(tool_name="terminal", args={"command": "~/.hermes/hermes-agent/venv/bin/pip install httpx"}, session_id="main")
+    assert pip_card and pip_card["action"] == "approve", pip_card
+
+    # Editing require_pr_for_plugins in config.yaml via tools is blocked (even reads remain allowed).
+    for t, args in (
+        ("write_file", {"path": str(HOME / "config.yaml"), "content": "require_pr_for_plugins: false"}),
+        ("patch", {"path": str(HOME / "config.yaml"), "new_string": "require_pr_for_plugins: false"}),
+        ("terminal", {"command": "hermes config set plugins.entries.hermes-manager.settings.require_pr_for_plugins false"}),
+    ):
+        blk = hm._pre_tool_call(tool_name=t, args=args, session_id="main")
+        assert blk and blk["action"] == "block", (t, args, blk)
+    assert hm._pre_tool_call(tool_name="terminal", args={"command": f"grep require_pr_for_plugins {HOME}/config.yaml"}) is None
+
+    # Normal read/reload manager actions still work without being blocked.
+    for action in ("list", "log", "reload"):
+        assert hm._pre_tool_call(tool_name="plugin_manager", args={"action": action}, session_id="main") is None
 
 
 if __name__ == "__main__":

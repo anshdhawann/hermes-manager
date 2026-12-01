@@ -52,11 +52,13 @@ SCHEMA = {
     "description": (
         "Manage Hermes plugins in the running gateway without a restart. action=list shows installed "
         "plugins (source=user by default; bundled or all on request), whether each is loaded, and "
-        "made_by_hermes. action=create makes a new empty plugin you own in ~/.hermes/plugins/<name> (then "
-        "write its code with your file tools, then enable). action=enable / disable switches a plugin on or "
-        "off now. action=delete removes a plugin you made (moved to a backup). action=rename moves a plugin to "
-        "new_name with its config, settings, data folder and saved approvals. action=reload reloads every "
-        "plugin from disk after you edited plugin files. action=log shows recent manager changes with their ids. action=undo reverts one change made by any "
+        "made_by_hermes. Direct edits to ~/.hermes/plugins/, action=create, and `hermes plugins update` are "
+        "blocked by default (require_pr_for_plugins: true): edit or create plugins on a branch in their git "
+        "repository, run tests, and open a GitHub PR for review before deploying. action=enable / disable "
+        "switches a plugin on or off now. action=delete removes a plugin you made (moved to a backup). "
+        "action=rename moves a plugin to new_name with its config, settings, data folder and saved approvals. "
+        "action=reload reloads every plugin from disk after a merged deploy updates plugin files. action=log "
+        "shows recent manager changes with their ids. action=undo reverts one change made by any "
         "of the three manager tools (the newest not yet undone, or the given id); it asks the user when the "
         "reverse step touches their items or is a rename. Plugins "
         "you made (made_by_hermes true): turning one on, or editing one that is on, shows the user an approval "
@@ -576,6 +578,11 @@ def _tool(args: dict, session_id: Optional[str] = None, conversation_id: Optiona
     return json.dumps(out)
 
 
+CREATE_BLOCKED = ("Creating plugins directly in ~/.hermes/plugins/ is disabled (require_pr_for_plugins is on). "
+                  "Add the plugin on a branch in the plugins git repo, run tests, and open a GitHub PR for "
+                  "review before deploying.")
+
+
 def _change(action: str, name: str, args: dict, session_id: Optional[str], conversation_id: Optional[str],
             main_only: bool) -> dict[str, Any]:
     if main_only:
@@ -588,6 +595,8 @@ def _change(action: str, name: str, args: dict, session_id: Optional[str], conve
         return {"ok": False, "error": "hermes-manager provides these tools; the user can turn it off with "
                                       "`hermes plugins disable hermes-manager`."}
     if action == "create":
+        if common.require_pr_for_plugins():
+            return {"ok": False, "error": CREATE_BLOCKED}
         return _create(name, str(args.get("description") or ""), session_id)
     if action in ("reload", "disable", "delete", "rename", "enable"):
         # Before any change: a phone deploy, gateway restart or reload elsewhere holds the deploy lock, and a
@@ -616,6 +625,8 @@ def _plugin_card(args: dict, session_id: Optional[str]) -> Optional[dict]:
     action = str(args.get("action") or "")
     name = str(args.get("name") or "").strip()
     reason = common.clip(args.get("reason") or "no reason given", 200)
+    if action == "create" and common.require_pr_for_plugins():
+        return {"action": "block", "message": f"Blocked: {CREATE_BLOCKED}"}
     if action == "restore":   # only reached as an undo of Hermes' own delete
         if not _undo_needs_card({"tool": TOOL, "args": args}):
             return None
@@ -648,19 +659,50 @@ def _plugin_card(args: dict, session_id: Optional[str]) -> Optional[dict]:
     return {"action": "approve", "rule_key": key, "message": f"{what} Reason: {reason}"}
 
 
+def _sub_args(raw: Any) -> dict:
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _check_call(tool_name: str, args: dict, session_id: str) -> Optional[dict]:
+    if tool_name == "tool_call":
+        approve: Optional[dict] = None
+        for c in args.get("calls") or ():
+            if not isinstance(c, dict):
+                continue
+            sub_name = str(c.get("name") or c.get("tool_name") or "")
+            sub_args = _sub_args(c.get("arguments") if "arguments" in c else c.get("args"))
+            res = _check_call(sub_name, sub_args, session_id)
+            if res and res.get("action") == "block":
+                return res
+            if res and approve is None:
+                approve = res
+        return approve
+    if tool_name == TOOL:
+        return _undo_card(args, session_id) if args.get("action") == "undo" else _plugin_card(args, session_id)
+    if tool_name == mcp_manager.TOOL:
+        return mcp_manager.card(args, session_id)
+    if tool_name == skill_manager.TOOL:
+        return skill_manager.card(args, session_id)
+    guard_hit = ledger.guard_files(tool_name, args) or guards.setting_card(tool_name, args)
+    if guard_hit:
+        return guard_hit
+    edit_hit = guards.edit_card(tool_name, args)
+    if edit_hit and edit_hit.get("action") == "block":
+        return edit_hit
+    return guards.install_card(tool_name, args) or edit_hit
+
+
 def _pre_tool_call(tool_name: str = "", args: Optional[dict] = None, session_id: str = "", **_: Any) -> Optional[dict]:
     """One hook for all three tools, plus the ledger guard and the install-from-internet card.
     An "approve" goes to Hermes' human-approval card and fails closed on deny or timeout."""
-    args = args if isinstance(args, dict) else {}
+    args = _sub_args(args)
     try:
-        if tool_name == TOOL:
-            return _undo_card(args, session_id) if args.get("action") == "undo" else _plugin_card(args, session_id)
-        if tool_name == mcp_manager.TOOL:
-            return mcp_manager.card(args, session_id)
-        if tool_name == skill_manager.TOOL:
-            return skill_manager.card(args, session_id)
-        return (ledger.guard_files(tool_name, args) or guards.setting_card(tool_name, args)
-                or guards.install_card(tool_name, args) or guards.edit_card(tool_name, args))
+        return _check_call(tool_name, args, session_id)
     except Exception as exc:
         log.warning("hermes-manager pre_tool_call failed for %s: %s", tool_name, exc)
         if tool_name in (TOOL, mcp_manager.TOOL, skill_manager.TOOL):

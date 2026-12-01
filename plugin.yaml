@@ -1,13 +1,15 @@
 name: hermes-manager
-version: 0.5.1
+version: 0.6.0
 description: >-
   Let Hermes manage its own plugins, skills and MCP servers without a restart. Tools: plugin_manager
   (list, create, enable, disable, delete, rename, reload, log, undo), skill_manager (list, enable, disable) and
-  mcp_manager (list, add, enable, disable, reconnect, login). Turning on any plugin, even one Hermes made,
-  shows an approval card; so do changes to the user's things, every MCP add and installs into ~/.hermes.
-  Every change is logged (/manager-log) and can be undone (/manager-undo). Also `hermes reload-plugins`
-  and /reload-plugins. Reloads take a machine-wide deploy lock (deploy_lock.py, `~/.hermes/bin/deploy-lock`)
-  so they never run during a deploy or restart.
+  mcp_manager (list, add, enable, disable, reconnect, login). Direct edits to live ~/.hermes/plugins/ files,
+  in-place plugin creation, and `hermes plugins update` are blocked by default (require_pr_for_plugins: true)
+  so every plugin change goes through a git branch, PR review, and tests before shipping. Turning on any
+  plugin, even one Hermes made, shows an approval card; so do changes to the user's things, every MCP add and
+  installs into ~/.hermes. Every change is logged (/manager-log) and can be undone (/manager-undo). Also
+  `hermes reload-plugins` and /reload-plugins. Reloads take a machine-wide deploy lock (deploy_lock.py,
+  `~/.hermes/bin/deploy-lock`) so they never run during a deploy or restart.
 author: anshdhawann
 license: Apache-2.0
 homepage: https://github.com/anshdhawann/hermes-manager
@@ -24,6 +26,14 @@ provides_hooks:
   - post_tool_call
 requires_env: []
 config_schema:
+  require_pr_for_plugins:
+    type: bool
+    default: true
+    required: false
+    description: >-
+      Block direct edits to ~/.hermes/plugins/, in-place plugin_manager create, and `hermes plugins update` so
+      plugin changes must go through a git branch, PR review, and tests first. On by default; only the user
+      should turn it off directly in ~/.hermes/config.yaml.
   trust_own_items:
     type: bool
     default: false
