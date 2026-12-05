@@ -87,6 +87,13 @@ def trust_own_items() -> bool:
     return setting("trust_own_items") is True
 
 
+def require_pr_for_plugins() -> bool:
+    """True by default: block direct live edits and in-place plugin creation under ~/.hermes/plugins/ so every
+    plugin change goes through a git branch, PR review, and tests before shipping. Only an explicit boolean
+    ``false`` in config.yaml disables it (fails closed toward PR-first)."""
+    return setting("require_pr_for_plugins") is not False
+
+
 def enabled_plugins() -> set[str]:
     """Keys in ``plugins.enabled``: the plugins that load on the next reload."""
     try:

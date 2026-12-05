@@ -46,8 +46,8 @@ Read this before you install it.
 - **Writes Hermes' config.** `~/.hermes/config.yaml`: `plugins.enabled` / `plugins.disabled`, `skills.disabled`,
   `mcp_servers.<name>` (add, `enabled`), and on a rename the plugin's `plugins.entries.<name>` settings. It always
   writes through Hermes' own `save_config`.
-- **Writes plugin folders.** Creates `~/.hermes/plugins/<name>` (`plugin_manager create`), renames them, and on
-  delete moves them to `~/.hermes/backups/hermes-manager/`. Rename also moves `~/.hermes/plugin-data/<name>`.
+- **Writes plugin folders.** Creates `~/.hermes/plugins/<name>` (`plugin_manager create`, only when
+  `require_pr_for_plugins` is off), renames them, and on delete moves them to `~/.hermes/backups/hermes-manager/`. Rename also moves `~/.hermes/plugin-data/<name>`.
 - **Keeps its own files** in `~/.hermes/hermes-manager/`: `ledger.json` (what Hermes made) and `changes.jsonl`
   (every change, with chat id, tool, item and result). Nothing is sent anywhere. No telemetry.
 - **Reads** `~/.hermes/state.db` read-only, to find your main chat and which chats are mid-reply.
@@ -63,7 +63,32 @@ Read this before you install it.
 - **Unattended runs:** cards go through Hermes' approval system, so under cron or other non-interactive runs a
   change that needs a card fails closed instead of waiting.
 
+## Deploy lock
+
+One phone deploy, plugin reload or gateway restart at a time on this computer, whoever starts it (a Hermes chat,
+Claude Code, Terminal, a script). `deploy_lock.py` is a small lock file (`~/.hermes/locks/deploy.json`, made with an
+atomic hard link) and a command line; install puts `~/.hermes/bin/deploy-lock` in front of it.
+
+```
+deploy-lock run <what> [--wait SEC] -- <command>   # take it, run, give it back (busy: exit 75 with who and since when)
+deploy-lock take <what> --owner NAME               # hold it across steps (merge + deploy), frees itself after 20 min
+deploy-lock release --owner NAME
+deploy-lock status
+```
+
+Every reload here (`/reload-plugins`, `hermes reload-plugins`, `plugin_manager` reload/enable/disable/delete/rename)
+takes it and refuses while someone else holds it, before changing anything. The chat holding it may still reload.
+A holder whose process ended, or that is past its ttl, no longer blocks. The owner is `--owner`, else
+`$DEPLOY_LOCK_OWNER`, else the Hermes chat (`$HERMES_SESSION_ID`), else the Claude Code session, else a one-off.
+
 ## Who can change what
+
+By default (`require_pr_for_plugins` on, see [Settings](#settings)) Hermes may not edit, create or update anything
+under `~/.hermes/plugins/` at all: file edits, shell writes (`cp`, `sed -i`, `tar -C`, `unzip -d`, `curl -o`,
+`patch`, `git clone`/`worktree add`, ...), `plugin_manager create` and `hermes plugins update` are blocked with a
+pointer to edit on a branch, run tests and open a PR. Deploying the merged change into the live folder is your step.
+If the check itself fails on such a call, the call is blocked. The cards below apply to plugin files only when the
+setting is off; the rest of the list (enable, disable, delete, rename, MCP, skills) is unchanged.
 
 1. **No card.** Listing, reloading and reading the log. Turning off or deleting (to a backup) a plugin
    Hermes made with `plugin_manager create`. Any change to the skills Hermes made with `skill_manage create`
@@ -104,16 +129,23 @@ The cards check what Hermes **means** to do, from the tool call it sends. They c
 
 ## Settings
 
-One setting, under `plugins.entries.hermes-manager.settings` in `~/.hermes/config.yaml` (the Desktop Plugins tab
-shows it as a switch):
+Two settings, under `plugins.entries.hermes-manager.settings` in `~/.hermes/config.yaml` (the Desktop Plugins tab
+shows them as switches):
 
 ```yaml
 plugins:
   entries:
     hermes-manager:
       settings:
-        trust_own_items: false   # default
+        trust_own_items: false          # default
+        require_pr_for_plugins: true    # default
 ```
+
+`require_pr_for_plugins` (default on; only a real `false` turns it off) blocks every edit Hermes makes to live
+plugin files under `~/.hermes/plugins/`, `plugin_manager create`, and `hermes plugins update`: plugin changes go
+through a branch, tests and a GitHub PR, and you deploy the merged result. Reads, backups out of the folder, and
+edits in a plugin's own git clone (including this plugin's repo) are allowed. Hermes changing this setting in
+`config.yaml` is blocked. With it off, plugin edits get the approval cards described above.
 
 `trust_own_items: true` lets Hermes turn on, and edit while on, the plugins it made itself with no card, from any
 chat. It suits a long-running agent that builds its own helpers, where you have decided to trust what it writes.
@@ -194,6 +226,8 @@ If Hermes adds public seams for these, the plugin will move to them.
 ## Tests
 
 `~/.hermes/hermes-agent/venv/bin/python -I tests/test_hermes_manager.py` runs the unit tests with Hermes stubbed out. Any Python 3.11+ with PyYAML works; without PyYAML the tests stop and say so.
+`bash tests/test_deploy_lock.sh` tests the deploy-lock command line (two runs at once, re-entry, take/release, stale
+holders, `--wait`, an 8-way race) against a temp lock file.
 
 `scripts/livetest.sh` runs real Hermes in a throwaway home. It covers a real MCP server, a real skill and
 a real plugin, and never touches `~/.hermes`. Set `HERMES_AGENT_DIR` if your hermes-agent checkout is not

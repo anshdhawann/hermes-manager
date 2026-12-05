@@ -30,12 +30,13 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import shutil
 import time
 from pathlib import Path
 from typing import Any, Optional
 
-from . import common, guards, ledger, mcp_manager, rename as _rename, skill_manager
+from . import common, deploy_lock, guards, ledger, mcp_manager, rename as _rename, skill_manager
 
 log = logging.getLogger("hermes_manager")
 NAME = "hermes-manager"
@@ -51,11 +52,13 @@ SCHEMA = {
     "description": (
         "Manage Hermes plugins in the running gateway without a restart. action=list shows installed "
         "plugins (source=user by default; bundled or all on request), whether each is loaded, and "
-        "made_by_hermes. action=create makes a new empty plugin you own in ~/.hermes/plugins/<name> (then "
-        "write its code with your file tools, then enable). action=enable / disable switches a plugin on or "
-        "off now. action=delete removes a plugin you made (moved to a backup). action=rename moves a plugin to "
-        "new_name with its config, settings, data folder and saved approvals. action=reload reloads every "
-        "plugin from disk after you edited plugin files. action=log shows recent manager changes with their ids. action=undo reverts one change made by any "
+        "made_by_hermes. Direct edits to ~/.hermes/plugins/, action=create, and `hermes plugins update` are "
+        "blocked by default (require_pr_for_plugins: true): edit or create plugins on a branch in their git "
+        "repository, run tests, and open a GitHub PR for review before deploying. action=enable / disable "
+        "switches a plugin on or off now. action=delete removes a plugin you made (moved to a backup). "
+        "action=rename moves a plugin to new_name with its config, settings, data folder and saved approvals. "
+        "action=reload reloads every plugin from disk after a merged deploy updates plugin files. action=log "
+        "shows recent manager changes with their ids. action=undo reverts one change made by any "
         "of the three manager tools (the newest not yet undone, or the given id); it asks the user when the "
         "reverse step touches their items or is a rename. Plugins "
         "you made (made_by_hermes true): turning one on, or editing one that is on, shows the user an approval "
@@ -91,12 +94,54 @@ def _home() -> Path:
     return common.home()
 
 
-def reload_everywhere() -> dict[str, Any]:
+def _lock_owner(session_id: Optional[str] = None) -> tuple[str, str]:
+    """Who a reload takes the deploy lock as: the chat asking (so a chat holding the lock for its own deploy
+    may reload), else a script's DEPLOY_LOCK_OWNER, else a one-off owner that never re-enters."""
+    if session_id:   # in the gateway: the chat (the gateway's own environment is not the chat's)
+        return f"hermes:{session_id}", "a plugin reload from a Hermes chat"
+    env = os.environ.get("DEPLOY_LOCK_OWNER", "").strip()   # Terminal / a script under `deploy-lock run`
+    if env:
+        return env, env
+    sid = os.environ.get("HERMES_SESSION_ID", "").strip()    # a Hermes chat's terminal command
+    if sid:
+        return f"hermes:{sid}", "a plugin reload from a Hermes chat"
+    return f"auto:plugin-reload#{os.getpid()}-{time.monotonic_ns()}", "a plugin reload"
+
+
+def lock_busy(session_id: Optional[str] = None) -> Optional[str]:
+    """The deploy lock's busy message when someone else holds it (a phone deploy, a gateway restart, another
+    reload), else None. Never raises: a broken lock file must not stop plugin management."""
+    try:
+        holder = deploy_lock.read()
+    except Exception as exc:
+        log.warning("hermes-manager: deploy lock unreadable: %s", exc)
+        return None
+    if holder is None or holder.get("owner") == _lock_owner(session_id)[0]:
+        return None
+    return deploy_lock.message(holder)
+
+
+def reload_everywhere(session_id: Optional[str] = None) -> dict[str, Any]:
     """Force plugin re-discovery in every running Hermes process of this profile: the Desktop/dashboard
     backend (``hermes serve``, if one runs) and the gateway. Never raises.
 
+    Takes the machine-wide deploy lock (deploy_lock.py) for the reload, so it never runs during a phone
+    deploy, a gateway restart or another reload; then the result is ``{"busy": message}`` and nothing ran.
+
     Returns ``{"backend": answer | None, "gateway": answer | None}``: None means that process did not
     answer (not running, or too old for the verb)."""
+    owner, label = _lock_owner(session_id)
+    try:
+        with deploy_lock.held("plugin-reload", owner=owner, label=label, ttl=300):
+            return _reload_all()
+    except deploy_lock.Busy as busy:
+        return {"backend": None, "gateway": None, "busy": str(busy)}
+    except OSError as exc:  # the lock folder cannot be written: reload anyway, as before the lock existed
+        log.warning("hermes-manager: deploy lock not usable (%s); reloading without it", exc)
+        return _reload_all()
+
+
+def _reload_all() -> dict[str, Any]:
     from hermes_cli.plugins_activation import notify_serve_backend, reload_running_gateway
     out: dict[str, Any] = {"backend": None, "gateway": None}
     try:
@@ -114,6 +159,8 @@ def reload_everywhere() -> dict[str, Any]:
 
 def summary(result: dict[str, Any]) -> str:
     """Plain lines for Terminal and chat."""
+    if result.get("busy"):
+        return f"Not reloaded. {result['busy']}"
     lines = []
     gw = result.get("gateway")
     if gw is None:
@@ -174,7 +221,7 @@ async def _slash(raw_args: str = "", session_id: Optional[str] = None, session_k
     if busy:
         return (f"Not reloading: {len(busy)} other chat(s) are mid-reply ({', '.join(busy[:3])}). "
                 "Try again when they finish, or send /reload-plugins now.")
-    result = await asyncio.to_thread(reload_everywhere)
+    result = await asyncio.to_thread(reload_everywhere, session_id)
     return summary(result)
 
 
@@ -531,6 +578,10 @@ def _tool(args: dict, session_id: Optional[str] = None, conversation_id: Optiona
     return json.dumps(out)
 
 
+CREATE_BLOCKED = ("Creating plugins directly in ~/.hermes/plugins/ is disabled (require_pr_for_plugins is on). "
+                  + guards.PR_FIRST)
+
+
 def _change(action: str, name: str, args: dict, session_id: Optional[str], conversation_id: Optional[str],
             main_only: bool) -> dict[str, Any]:
     if main_only:
@@ -543,7 +594,15 @@ def _change(action: str, name: str, args: dict, session_id: Optional[str], conve
         return {"ok": False, "error": "hermes-manager provides these tools; the user can turn it off with "
                                       "`hermes plugins disable hermes-manager`."}
     if action == "create":
+        if common.require_pr_for_plugins():
+            return {"ok": False, "error": CREATE_BLOCKED}
         return _create(name, str(args.get("description") or ""), session_id)
+    if action in ("reload", "disable", "delete", "rename", "enable"):
+        # Before any change: a phone deploy, gateway restart or reload elsewhere holds the deploy lock, and a
+        # change whose reload is then refused would leave config and the running gateway disagreeing.
+        locked = lock_busy(session_id)
+        if locked:
+            return {"ok": False, "busy_lock": True, "message": f"Not changed. {locked}"}
     if action in ("reload", "disable", "delete", "rename"):
         busy = [] if args.get("now") is True else [
             b for b in _busy_chats(session_id) if b not in (conversation_id, session_id)]   # never this chat
@@ -552,7 +611,7 @@ def _change(action: str, name: str, args: dict, session_id: Optional[str], conve
                     "message": f"{len(busy)} other chat(s) are mid-reply ({', '.join(busy[:3])}). "
                                "Wait and call again; pass now=true only if the user asked."}
     if action == "reload":
-        result = reload_everywhere()
+        result = reload_everywhere(session_id)
         return {"ok": bool((result.get("gateway") or {}).get("reloaded")), "summary": summary(result)}
     if action == "delete":
         return _delete(name)
@@ -565,6 +624,8 @@ def _plugin_card(args: dict, session_id: Optional[str]) -> Optional[dict]:
     action = str(args.get("action") or "")
     name = str(args.get("name") or "").strip()
     reason = common.clip(args.get("reason") or "no reason given", 200)
+    if action == "create" and common.require_pr_for_plugins():
+        return {"action": "block", "message": f"Blocked: {CREATE_BLOCKED}"}
     if action == "restore":   # only reached as an undo of Hermes' own delete
         if not _undo_needs_card({"tool": TOOL, "args": args}):
             return None
@@ -597,24 +658,79 @@ def _plugin_card(args: dict, session_id: Optional[str]) -> Optional[dict]:
     return {"action": "approve", "rule_key": key, "message": f"{what} Reason: {reason}"}
 
 
+def _sub_args(raw: Any) -> dict:
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _check_call(tool_name: str, args: dict, session_id: str) -> Optional[dict]:
+    if tool_name == "tool_call":
+        # A backup only: Hermes core already unwraps tool_call and runs pre_tool_call on each real tool.
+        approve: Optional[dict] = None
+        calls = args.get("calls") if "calls" in args else ([args] if args.get("name") or args.get("tool_name") else [])
+        for c in calls or ():
+            if not isinstance(c, dict):
+                continue
+            sub_name = str(c.get("name") or c.get("tool_name") or "")
+            sub_args = _sub_args(c.get("arguments") if "arguments" in c else c.get("args"))
+            res = _check_call(sub_name, sub_args, session_id)
+            if res and res.get("action") == "block":
+                return res
+            if res and approve is None:
+                approve = res
+        return approve
+    if tool_name == TOOL:
+        return _undo_card(args, session_id) if args.get("action") == "undo" else _plugin_card(args, session_id)
+    if tool_name == mcp_manager.TOOL:
+        return mcp_manager.card(args, session_id)
+    if tool_name == skill_manager.TOOL:
+        return skill_manager.card(args, session_id)
+    guard_hit = ledger.guard_files(tool_name, args) or guards.setting_card(tool_name, args)
+    if guard_hit:
+        return guard_hit
+    edit_hit = guards.edit_card(tool_name, args)
+    if edit_hit and edit_hit.get("action") == "block":
+        return edit_hit
+    return guards.install_card(tool_name, args) or edit_hit
+
+
 def _pre_tool_call(tool_name: str = "", args: Optional[dict] = None, session_id: str = "", **_: Any) -> Optional[dict]:
     """One hook for all three tools, plus the ledger guard and the install-from-internet card.
     An "approve" goes to Hermes' human-approval card and fails closed on deny or timeout."""
-    args = args if isinstance(args, dict) else {}
+    args = _sub_args(args)
     try:
-        if tool_name == TOOL:
-            return _undo_card(args, session_id) if args.get("action") == "undo" else _plugin_card(args, session_id)
-        if tool_name == mcp_manager.TOOL:
-            return mcp_manager.card(args, session_id)
-        if tool_name == skill_manager.TOOL:
-            return skill_manager.card(args, session_id)
-        return (ledger.guard_files(tool_name, args) or guards.setting_card(tool_name, args)
-                or guards.install_card(tool_name, args) or guards.edit_card(tool_name, args))
+        return _check_call(tool_name, args, session_id)
     except Exception as exc:
         log.warning("hermes-manager pre_tool_call failed for %s: %s", tool_name, exc)
         if tool_name in (TOOL, mcp_manager.TOOL, skill_manager.TOOL):
             return {"action": "block", "message": f"hermes-manager could not check this change: {exc}"}
+        if tool_name in _FILE_TOOLS and _pr_first_on() and _may_touch_plugins(tool_name, args):
+            # require_pr_for_plugins is a hard block, so a check that broke must not let a live edit through.
+            return {"action": "block", "message": f"hermes-manager could not check this call ({exc}), and it names "
+                                                  f"~/.hermes/plugins/ while require_pr_for_plugins is on. "
+                                                  f"{guards.PR_FIRST}"}
         return None
+
+
+_FILE_TOOLS = ("write_file", "patch", "terminal", "execute_code", "tool_call")
+
+
+def _pr_first_on() -> bool:
+    try:
+        return common.require_pr_for_plugins()
+    except Exception:
+        return True   # cannot tell: treat as on
+
+
+def _may_touch_plugins(tool_name: str, args: dict) -> bool:
+    try:
+        return guards.names_plugins(tool_name, args)
+    except Exception:
+        return True   # cannot tell: treat as touching
 
 
 def _post_tool_call(tool_name: str = "", args: Optional[dict] = None, result: Any = None, session_id: str = "",
@@ -651,12 +767,19 @@ def _cli_setup(parser) -> None:
 
 
 def _cli_run(args) -> None:
+    locked = lock_busy()
+    if locked:
+        print(f"Not reloading. {locked}")
+        raise SystemExit(deploy_lock.BUSY)
     busy = [] if getattr(args, "now", False) else _busy_chats()
     if busy:
         print(f"Not reloading: {len(busy)} chat(s) are mid-reply ({', '.join(busy[:3])}). "
               "Try again when they finish, or run: hermes reload-plugins --now")
         return
-    print(summary(reload_everywhere()))
+    result = reload_everywhere()
+    print(summary(result))
+    if result.get("busy"):
+        raise SystemExit(deploy_lock.BUSY)
 
 
 def register(ctx) -> None:
