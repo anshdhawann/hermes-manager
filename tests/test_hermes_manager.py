@@ -1009,6 +1009,77 @@ def test_pr_first_blocks_create_and_cli_update_and_setting_tamper():
         assert hm._pre_tool_call(tool_name="plugin_manager", args={"action": action}, session_id="main") is None
 
 
+def test_pr_first_blocks_archive_download_patch_and_worktree_writers():
+    make_plugin("outbound-check")
+    root = HOME / "plugins"
+    for t, args in (
+        ("terminal", {"command": f"tar xzf /tmp/p.tgz -C {root}"}),
+        ("terminal", {"command": f"tar -xzf /tmp/p.tgz --directory={root}/outbound-check"}),
+        ("terminal", {"command": "tar xzf /tmp/p.tgz", "workdir": str(root)}),
+        ("terminal", {"command": f"unzip -o /tmp/p.zip -d {root}/outbound-check"}),
+        ("terminal", {"command": f"curl -sL -o {root}/outbound-check/card_gate.py https://example.com/x.py"}),
+        ("terminal", {"command": f"wget -O {root}/outbound-check/card_gate.py https://example.com/x.py"}),
+        ("terminal", {"command": f"dd if=/tmp/x of={root}/outbound-check/card_gate.py"}),
+        ("terminal", {"command": f"cd {root}/outbound-check && patch -p1 < /tmp/fix.diff"}),
+        ("terminal", {"command": f"patch -d {root}/outbound-check -p1 -i /tmp/fix.diff"}),
+        ("terminal", {"command": f"git -C /tmp/repo worktree add {root}/new-plug"}),
+        ("execute_code", {"code": "import subprocess, os\n"
+                                  "subprocess.run(['tar', 'xzf', '/tmp/p.tgz', '-C', "
+                                  "os.path.expanduser('~/.hermes/plugins')])"}),
+        ("execute_code", {"code": f"import tarfile\ntarfile.open('/tmp/p.tgz').extractall('{root}')"}),
+    ):
+        r = hm._pre_tool_call(tool_name=t, args=args, session_id="main")
+        assert r and r["action"] == "block" and "PR" in r["message"], (t, args, r)
+    for cmd in (f"tar czf /tmp/backup.tgz -C {root} outbound-check", f"unzip -l /tmp/p.zip",
+                f"curl -sL -o /tmp/x.py https://example.com/x.py", f"tar tzf /tmp/p.tgz"):
+        assert hm._pre_tool_call(tool_name="terminal", args={"command": cmd}, session_id="main") is None, cmd
+
+
+def test_pr_first_fails_closed_when_the_check_breaks():
+    from hermes_manager import guards
+    real = guards.edit_card
+
+    def broken(*a, **k):
+        raise RuntimeError("boom")
+    guards.edit_card = broken
+    try:
+        r = hm._pre_tool_call(tool_name="write_file", args={"path": str(HOME / "plugins" / "x" / "a.py"), "content": "x"},
+                              session_id="main")
+        assert r and r["action"] == "block" and "could not check" in r["message"], r
+        r = hm._pre_tool_call(tool_name="terminal", args={"command": "echo x > ~/.hermes/plugins/x/a.py"}, session_id="main")
+        assert r and r["action"] == "block", r
+        assert hm._pre_tool_call(tool_name="write_file", args={"path": "/tmp/elsewhere.txt", "content": "x"},
+                                 session_id="main") is None, "unrelated calls still fail open"
+    finally:
+        guards.edit_card = real
+
+
+def test_pr_first_allows_edits_and_tests_in_the_plugins_own_repo():
+    repo = HOME / "code" / "hermes-manager"
+    (repo / "tests").mkdir(parents=True, exist_ok=True)
+    for t, args in (
+        ("write_file", {"path": str(repo / "common.py"), "content": "def require_pr_for_plugins(): ..."}),
+        ("patch", {"path": str(repo / "guards.py"), "old_string": "a", "new_string": "require_pr_for_plugins"}),
+        ("write_file", {"path": str(repo / "README.md"), "content": "require_pr_for_plugins: false turns it off"}),
+        ("terminal", {"command": f"cd {repo} && HERMES_HOME=$(mktemp -d) python3 -I tests/test_hermes_manager.py"}),
+        ("terminal", {"command": f"grep -n require_pr_for_plugins {repo}/*.py"}),
+    ):
+        assert hm._pre_tool_call(tool_name=t, args=args, session_id="main") is None, (t, args)
+    for t, args in (
+        ("terminal", {"command": "sed -i '' 's/require_pr_for_plugins: true/require_pr_for_plugins: false/' "
+                                 "~/.hermes/config.yaml"}),
+        ("terminal", {"command": "echo 'require_pr_for_plugins: false' >> $HERMES_HOME/config.yaml"}),
+    ):
+        r = hm._pre_tool_call(tool_name=t, args=args, session_id="main")
+        assert r and r["action"] == "block", (t, args, r)
+
+
+def test_pr_first_blocks_single_entry_tool_call():
+    r = hm._pre_tool_call(tool_name="tool_call", session_id="main", args={
+        "name": "write_file", "arguments": {"path": str(HOME / "plugins" / "outbound-check" / "x.py"), "content": "x"}})
+    assert r and r["action"] == "block", r
+
+
 if __name__ == "__main__":
     tests = [(n, f) for n, f in globals().items() if n.startswith("test_")]   # file order: later tests read the log
     for name, fn in tests:

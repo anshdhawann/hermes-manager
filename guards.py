@@ -34,6 +34,9 @@ HERMES_CLI = re.compile(r"\bhermes(?:\s+\S+){0,4}?\s+(?:plugins?|mcp|skills?)\s+
                         r"(?:install|uninstall|enable|disable|remove|rm|add|update|delete|reset|config)\b")
 HERMES_PLUGINS_UPDATE = re.compile(r"\bhermes(?:\s+\S+){0,4}?\s+plugins?\s+update\b")
 CARD_MAX = 2000   # longer commands are refused, not clipped: the card must show what "Always allow" covers
+PR_FIRST = ("Edit the plugin on a branch in its git repository (e.g. ~/hermes-lab/hermes-plugins or the plugin's "
+            "own repo), run tests, and open a GitHub PR for review. Deploying the merged change into "
+            "~/.hermes/plugins/ (git pull --ff-only, an install script, a reload) is the user's step, not Hermes'.")
 TOO_LONG = {"action": "block", "message": f"This command is over {CARD_MAX} characters, too long to show on an "
                                           "approval card. Split it into shorter steps."}
 
@@ -104,8 +107,7 @@ def install_card(tool_name: str, args: dict) -> Optional[dict]:
     if common.require_pr_for_plugins() and HERMES_PLUGINS_UPDATE.search(command):
         return {"action": "block",
                 "message": "Blocked: updating plugins in place (`hermes plugins update`) is disabled "
-                           "(require_pr_for_plugins is on). Update the plugin on a branch in its git repo, "
-                           "run tests, and open a GitHub PR for review before deploying."}
+                           f"(require_pr_for_plugins is on). {PR_FIRST}"}
     cli = HERMES_CLI.search(command)
     if not cli:
         if not DOWNLOAD.search(command):
@@ -127,7 +129,9 @@ def install_card(tool_name: str, args: dict) -> Optional[dict]:
 
 # ---- the trust setting ------------------------------------------------------------------------------
 # trust_own_items lifts the card on Hermes' own plugins, so Hermes writing it by hand would undo the card
-# it is meant to keep. Writing it through a file or shell tool asks. A speed bump, not a sandbox.
+# it is meant to keep. Writing it into config.yaml through a file or shell tool asks; writing
+# require_pr_for_plugins there is blocked. Only the real config counts: this plugin's own repo names both keys.
+# A speed bump, not a sandbox.
 
 def setting_card(tool_name: str, args: dict) -> Optional[dict]:
     if tool_name not in ("write_file", "patch", "terminal", "execute_code") or not isinstance(args, dict):
@@ -143,6 +147,8 @@ def setting_card(tool_name: str, args: dict) -> Optional[dict]:
     code = str(args.get("command") or args.get("code") or "")
     if tool_name in ("terminal", "execute_code") and not (writes(code) or CONFIG_SET.search(code)):
         return None   # reading it is fine
+    if not _targets_config(tool_name, args, code):
+        return None   # the key named in this plugin's own repo (code, docs, tests): not the setting itself
     if has_pr:
         return {"action": "block",
                 "message": "Blocked: only the user may change hermes-manager's require_pr_for_plugins setting "
@@ -154,6 +160,21 @@ def setting_card(tool_name: str, args: dict) -> Optional[dict]:
     return {"action": "approve", "rule_key": f"hermes-manager:setting:{digest}",
             "message": "Change hermes-manager's trust_own_items setting? When it is true, Hermes turns on and "
                        f"edits plugins it made with no card. {tool_name}: {shown}"}
+
+
+_CONFIG_TEXT = re.compile(r"(?:~|\$HOME|\$\{HOME\}|\$HERMES_HOME|\$\{HERMES_HOME\}|/Users/[^/\s]+|/home/[^/\s]+)"
+                          r"(?:/\.hermes)?/config\.yaml\b")
+
+
+def _targets_config(tool_name: str, args: dict, code: str) -> bool:
+    """True when the call writes (or may write) Hermes' own config.yaml, or runs ``config set``. Editing this
+    plugin's repo (common.py, guards.py, README, tests) or running its tests names the key but is not a change."""
+    if tool_name in ("terminal", "execute_code") and CONFIG_SET.search(code):
+        return True
+    cfg = _both(str(common.home() / "config.yaml"))
+    if any(p in cfg for p in touched(tool_name, args, guess_home=tool_name in ("write_file", "patch"))):
+        return True
+    return tool_name in ("terminal", "execute_code") and bool(_CONFIG_TEXT.search(code))
 
 
 # ---- edits to plugin files --------------------------------------------------------------------
@@ -215,7 +236,8 @@ _CODE_WRITES = re.compile(   # inline python/js that writes files (or shells out
     r"write_text|write_bytes|\bopen\([^)]*,\s*(?:mode\s*=\s*)?['\"][rbt]*[wax+]|\bshutil\.\w+|\bos\.(?:remove|unlink|"
     r"rename|replace|rmdir|removedirs|makedirs|mkdir|symlink|link|chmod|truncate)\b|\.(?:unlink|rmdir|rename|"
     r"touch|mkdir|symlink_to|chmod)\(|\b(?:writeFile|appendFile|rmSync|unlinkSync|renameSync|copyFile|cpSync|mkdirSync)"
-    r"|['\"](?:cp|mv|rm|rsync|ln|tee|touch|truncate|chmod)['\" ]|\bsed\s+-i|\bgit\b[^\n]*\b(?:apply|checkout|reset|pull)\b")
+    r"|['\"](?:cp|mv|rm|rsync|ln|tee|touch|truncate|chmod|tar|bsdtar|unzip|ditto|curl|wget|dd|patch)['\" ]|\bsed\s+-i"
+    r"|\bgit\b[^\n]*\b(?:apply|checkout|reset|pull|worktree)\b|\bextractall\(|\bunpack_archive\(|\burlretrieve\(")
 _ASSIGN = re.compile(r"(?:^|[\s;&|(])(?:export\s+)?([A-Za-z_]\w*)=(\"[^\"]*\"|'[^']*'|[^\s;&|)]*)")
 _HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_]\w*)\1")
 _OPS = set(";&|()<>\n")
@@ -253,6 +275,87 @@ def _code_dests(code: str) -> list[str]:
     return [w for w in _SPLIT.split(code) if "/" in w and os.path.basename(os.path.normpath(_expand(w))) != "plugins"]
 
 
+def _opt_values(rest: list[str], shorts: str, longs: tuple[str, ...] = ()) -> list[str]:
+    """Values of options: ``-C dir``, ``-Cdir``, ``-xzf a.tgz`` (bundle ending in the letter), ``--opt=v``,
+    ``--opt v``. ``shorts`` lists the short letters that take a value."""
+    vals: list[str] = []
+    for k, a in enumerate(rest):
+        nxt = rest[k + 1] if k + 1 < len(rest) else None
+        if a.startswith("--"):
+            name, eq, val = a.partition("=")
+            if name in longs:
+                vals += [val] if eq else ([nxt] if nxt is not None else [])
+        elif a.startswith("-") and len(a) > 1:
+            for i, ch in enumerate(a[1:], 1):
+                if ch in shorts:
+                    vals += [a[i + 1:]] if a[i + 1:] else ([nxt] if nxt is not None else [])
+                    break
+    return [v for v in vals if v and v != "-"]
+
+
+def _archive_dests(cmd: str, rest: list[str]) -> list[str]:
+    """Where tar / unzip / curl / wget / dd / patch write. A tool that writes into the current folder
+    by default returns "." so a ``cd`` or ``workdir`` into a plugin counts."""
+    if cmd in ("tar", "bsdtar", "gtar"):
+        letters = "".join(a.lstrip("-") for k, a in enumerate(rest)
+                          if (a.startswith("-") and not a.startswith(("--", "-C", "-f"))) or (k == 0 and not a.startswith("-")))
+        if "x" in letters or any(a in ("--extract", "--get") for a in rest):
+            return _opt_values(rest, "C", ("--directory",)) or ["."]
+        if any(c in letters for c in "cruA") or any(a in ("--create", "--append", "--update") for a in rest):
+            first = rest[0] if rest and not rest[0].startswith("-") and "f" in rest[0] else ""
+            return _opt_values(rest, "f", ("--file",)) or ([rest[1]] if first and len(rest) > 1 else [])
+        return []
+    if cmd == "unzip":
+        if any(a in ("-l", "-t", "-p", "-Z", "-v", "-z") for a in rest):
+            return []
+        return _opt_values(rest, "d") or ["."]
+    if cmd == "curl":
+        outs = _opt_values(rest, "o", ("--output",))
+        folder = _opt_values(rest, "", ("--output-dir",))
+        remote = any(a in ("--remote-name", "--remote-name-all", "-J") or
+                     (a.startswith("-") and not a.startswith("--") and "O" in a.split("o")[0]) for a in rest)
+        base = folder[0] if folder else "."
+        return [o if os.path.isabs(o) or not folder else os.path.join(base, o) for o in outs] + ([base] if remote else [])
+    if cmd == "wget":
+        if "--spider" in rest:
+            return []
+        doc = _opt_values(rest, "O", ("--output-document",))
+        if doc:
+            return doc
+        return _opt_values(rest, "P", ("--directory-prefix",)) or ["."]
+    if cmd == "dd":
+        return [a[3:] for a in rest if a.startswith("of=")]
+    if cmd == "patch":
+        takes = {"-i", "-o", "-d", "-D", "-r", "-B", "-F", "-V", "-z", "-Y", "-p", "--input", "--output", "--directory"}
+        where, outs, pos, k = ".", [], [], 0
+        while k < len(rest):
+            a = rest[k]
+            if a in takes and k + 1 < len(rest):
+                if a in ("-d", "--directory"):
+                    where = rest[k + 1]
+                elif a in ("-o", "--output"):
+                    outs.append(rest[k + 1])
+                k += 2
+                continue
+            if a.startswith("--directory="):
+                where = a.split("=", 1)[1]
+            elif a.startswith("--output="):
+                outs.append(a.split("=", 1)[1])
+            elif a.startswith("-d") and len(a) > 2:
+                where = a[2:]
+            elif a.startswith("-o") and len(a) > 2:
+                outs.append(a[2:])
+            elif not a.startswith("-"):
+                pos.append(a)
+            k += 1
+        targets = outs or pos[:1]
+        return [t if os.path.isabs(t) or where == "." else os.path.join(where, t) for t in targets] or [where]
+    return []
+
+
+_ARCHIVERS = {"tar", "bsdtar", "gtar", "unzip", "curl", "wget", "dd", "patch"}
+
+
 def _segment_dests(seg: list[str], body: Optional[str]) -> list[str]:
     out, args, i = [], [], 0
     while i < len(seg):   # pull redirect targets out first
@@ -278,7 +381,9 @@ def _segment_dests(seg: list[str], body: Optional[str]) -> list[str]:
         return out
     cmd, rest = os.path.basename(args[0]), args[1:]
     files = [a for a in rest if not a.startswith("-")]
-    if cmd in _COPY and files:
+    if cmd in _ARCHIVERS:
+        out += _archive_dests(cmd, rest)
+    elif cmd in _COPY and files:
         if "-t" in rest and rest.index("-t") + 1 < len(rest):
             out.append(rest[rest.index("-t") + 1])
         else:
@@ -298,7 +403,18 @@ def _segment_dests(seg: list[str], body: Optional[str]) -> list[str]:
             if rest[k] == "-C" and k + 1 < len(rest):
                 where = rest[k + 1]; k += 1
             k += 1
-        if k < len(rest) and rest[k] in _GIT_WRITE:
+        if k + 1 < len(rest) and rest[k] == "worktree" and rest[k + 1] == "add":
+            pos, j = [], k + 2
+            while j < len(rest):
+                if rest[j] in ("-b", "-B", "--reason") and j + 1 < len(rest):
+                    j += 2
+                    continue
+                if not rest[j].startswith("-"):
+                    pos.append(rest[j])
+                j += 1
+            if pos:
+                out.append(pos[0] if where == "." or os.path.isabs(pos[0]) else os.path.join(where, pos[0]))
+        elif k < len(rest) and rest[k] in _GIT_WRITE:
             if rest[k] == "clone":
                 pos = [a for a in rest[k + 1:] if not a.startswith("-")]
                 if len(pos) >= 2:
@@ -356,27 +472,75 @@ def written(tool_name: str, args: dict) -> tuple[list[str], set[Path]]:
     return words, paths
 
 
+# Writers that the destination parser above may not model. With require_pr_for_plugins on, a shell call that
+# names the plugins folder, uses one of these and has no modelled destination is blocked (python/node running a
+# script is not: running a plugin's tests stays allowed).
+_FALLBACK_WRITES = re.compile(
+    r">|\btee\b|\bsed\s+-i|\bperl\s+-p?i|\bmv\b|\bcp\b|\brm\b|\brsync\b|\btruncate\b|\bln\b|\bchmod\b|\btouch\b"
+    r"|\bmkdir\b|\binstall\b|\bditto\b|\b(?:bsd|g)?tar\b|\bunzip\b|\b7za?\b|\bcpio\b|\bcurl\b|\bwget\b|\bdd\b"
+    r"|\bpatch\b|\bgit\s+(?:\S+\s+){0,3}?(?:apply|am|checkout|restore|reset|merge|pull|rebase|switch|stash|clean|worktree|clone)\b")
+# Inline code that shells out to (or calls) a writer: with the plugins folder named, it counts as a write.
+_CODE_TOOLS = re.compile(
+    r"['\"](?:cp|mv|rm|rsync|ln|tee|touch|truncate|chmod|tar|bsdtar|unzip|ditto|curl|wget|dd|patch|install|git)['\"]"
+    r"|\bshutil\.(?:copy\w*|move|rmtree|unpack_archive)|\bextractall\(|\burlretrieve\(|\bos\.(?:system|popen)\(")
+
+
+def _plugin_texts() -> set[str]:
+    return {str(common.home() / "plugins"), "~/.hermes/plugins", "$HOME/.hermes/plugins", "${HOME}/.hermes/plugins",
+            ".hermes/plugins", "$HERMES_HOME/plugins", "${HERMES_HOME}/plugins"}
+
+
+def _in_plugins(paths: set[Path]) -> bool:
+    root = _both(str(common.home() / "plugins"))
+    return any(_under(p, r) for p in paths for r in root)
+
+
+def names_plugins(tool_name: str, args: dict) -> bool:
+    """True when a call names the live plugins folder anywhere: as text, or as a path it may touch (after
+    workdir, ``cd``, ``~`` and links). Used to fail closed: it over-matches on purpose."""
+    text = json.dumps(args, default=str)
+    if any(t in text for t in _plugin_texts()):
+        return True
+    if tool_name in ("write_file", "patch", "terminal", "execute_code"):
+        return _in_plugins(touched(tool_name, args, guess_home=True))
+    return False
+
+
+def _pr_block(names: str) -> dict:
+    return {"action": "block",
+            "message": f"Blocked: do not edit live plugin files under ~/.hermes/plugins/ ({names}) directly "
+                       f"(require_pr_for_plugins is on). {PR_FIRST}"}
+
+
 def edit_card(tool_name: str, args: dict) -> Optional[dict]:
     if tool_name not in ("write_file", "patch", "terminal", "execute_code") or not isinstance(args, dict):
         return None
     from . import ledger
     pr_only = common.require_pr_for_plugins()
+    words: list[str] = []
     if tool_name == "write_file":
-        keys = _plugin_keys(str(args.get("path") or ""), touched(tool_name, args, guess_home=True), include_new=pr_only)
+        paths = touched(tool_name, args, guess_home=True)
+        keys = _plugin_keys(str(args.get("path") or ""), paths, include_new=pr_only)
     elif tool_name == "patch":
-        keys = _plugin_keys(" ".join(str(v) for v in args.values()), touched(tool_name, args, guess_home=True),
-                            include_new=pr_only)
+        paths = touched(tool_name, args, guess_home=True)
+        keys = _plugin_keys(" ".join(str(v) for v in args.values()), paths, include_new=pr_only)
     else:
         words, paths = written(tool_name, args)
-        if not words:
-            return None
-        keys = _plugin_keys(" ".join(words), paths, include_new=pr_only)
-    if pr_only and keys:
-        names = ", ".join(sorted(keys))
-        return {"action": "block",
-                "message": f"Blocked: do not edit live plugin files under ~/.hermes/plugins/ ({names}) directly. "
-                           "Edit the plugin on a branch in its git repository (e.g. ~/hermes-lab/hermes-plugins "
-                           "or the plugin's own repo), run tests, and open a GitHub PR for review before deploying."}
+        keys = _plugin_keys(" ".join(words), paths, include_new=pr_only) if words else set()
+    if pr_only:
+        if keys:
+            return _pr_block(", ".join(sorted(keys)))
+        if _in_plugins(paths):   # the bare plugins folder, or a plugins folder with nothing in it yet
+            return _pr_block("the plugins folder")
+        code = str(args.get("command") or args.get("code") or "")
+        if tool_name == "terminal" and not words and _FALLBACK_WRITES.search(_HARMLESS.sub(" ", code)) \
+                and names_plugins(tool_name, args) and not install_card(tool_name, args):   # hermes CLI: its own card
+            return _pr_block("a write this check cannot follow")
+        if tool_name == "execute_code" and _CODE_TOOLS.search(code) and names_plugins(tool_name, args):
+            return _pr_block("code that writes and names the plugins folder")
+        return None
+    if not words and tool_name in ("terminal", "execute_code"):
+        return None
     theirs = sorted(k for k in keys if not ledger.owned("plugin", k))
     live_own = [] if common.trust_own_items() else sorted(
         k for k in keys if ledger.owned("plugin", k) and k in common.enabled_plugins())

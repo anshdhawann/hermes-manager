@@ -579,8 +579,7 @@ def _tool(args: dict, session_id: Optional[str] = None, conversation_id: Optiona
 
 
 CREATE_BLOCKED = ("Creating plugins directly in ~/.hermes/plugins/ is disabled (require_pr_for_plugins is on). "
-                  "Add the plugin on a branch in the plugins git repo, run tests, and open a GitHub PR for "
-                  "review before deploying.")
+                  + guards.PR_FIRST)
 
 
 def _change(action: str, name: str, args: dict, session_id: Optional[str], conversation_id: Optional[str],
@@ -670,8 +669,10 @@ def _sub_args(raw: Any) -> dict:
 
 def _check_call(tool_name: str, args: dict, session_id: str) -> Optional[dict]:
     if tool_name == "tool_call":
+        # A backup only: Hermes core already unwraps tool_call and runs pre_tool_call on each real tool.
         approve: Optional[dict] = None
-        for c in args.get("calls") or ():
+        calls = args.get("calls") if "calls" in args else ([args] if args.get("name") or args.get("tool_name") else [])
+        for c in calls or ():
             if not isinstance(c, dict):
                 continue
             sub_name = str(c.get("name") or c.get("tool_name") or "")
@@ -707,7 +708,29 @@ def _pre_tool_call(tool_name: str = "", args: Optional[dict] = None, session_id:
         log.warning("hermes-manager pre_tool_call failed for %s: %s", tool_name, exc)
         if tool_name in (TOOL, mcp_manager.TOOL, skill_manager.TOOL):
             return {"action": "block", "message": f"hermes-manager could not check this change: {exc}"}
+        if tool_name in _FILE_TOOLS and _pr_first_on() and _may_touch_plugins(tool_name, args):
+            # require_pr_for_plugins is a hard block, so a check that broke must not let a live edit through.
+            return {"action": "block", "message": f"hermes-manager could not check this call ({exc}), and it names "
+                                                  f"~/.hermes/plugins/ while require_pr_for_plugins is on. "
+                                                  f"{guards.PR_FIRST}"}
         return None
+
+
+_FILE_TOOLS = ("write_file", "patch", "terminal", "execute_code", "tool_call")
+
+
+def _pr_first_on() -> bool:
+    try:
+        return common.require_pr_for_plugins()
+    except Exception:
+        return True   # cannot tell: treat as on
+
+
+def _may_touch_plugins(tool_name: str, args: dict) -> bool:
+    try:
+        return guards.names_plugins(tool_name, args)
+    except Exception:
+        return True   # cannot tell: treat as touching
 
 
 def _post_tool_call(tool_name: str = "", args: Optional[dict] = None, result: Any = None, session_id: str = "",
