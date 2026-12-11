@@ -10,7 +10,7 @@ runs and for anything that is yours, a log of every change, and one-step undo.
 |---|---|
 | `plugin_manager` | list, create, enable, disable, delete, rename, reload, log, undo |
 | `skill_manager` | list, enable, disable (creating, editing and deleting skills stays with Hermes' own `skill_manage`) |
-| `mcp_manager` | list, add, enable, disable, reconnect, login (removing your own server stays with you: `hermes mcp remove <name>`) |
+| `mcp_manager` | list, add, update, enable, disable, reconnect, login (removing your own server stays with you: `hermes mcp remove <name>`) |
 
 It also adds these commands:
 - `hermes reload-plugins [--now]` in a terminal.
@@ -44,14 +44,16 @@ default profile. Pin one chat before you use the manager. With no pinned chat th
 Read this before you install it.
 
 - **Writes Hermes' config.** `~/.hermes/config.yaml`: `plugins.enabled` / `plugins.disabled`, `skills.disabled`,
-  `mcp_servers.<name>` (add, `enabled`), and on a rename the plugin's `plugins.entries.<name>` settings. It always
+  `mcp_servers.<name>` (add, update, `enabled`), and on a rename the plugin's `plugins.entries.<name>` settings. It always
   writes through Hermes' own `save_config`.
 - **Writes plugin folders.** Creates `~/.hermes/plugins/<name>` (`plugin_manager create`), renames them, and on
   delete moves them to `~/.hermes/backups/hermes-manager/`. Rename also moves `~/.hermes/plugin-data/<name>`.
+  An MCP `update` saves the entry it replaces there too (`mcp-<name>-<time>.json`, readable only by you), so undo
+  can put it back; the change log keeps only its hash, never env or header values.
 - **Keeps its own files** in `~/.hermes/hermes-manager/`: `ledger.json` (what Hermes made) and `changes.jsonl`
   (every change, with chat id, tool, item and result). Nothing is sent anywhere. No telemetry.
 - **Reads** `~/.hermes/state.db` read-only, to find your main chat and which chats are mid-reply.
-- **Starts programs** only through MCP: `mcp_manager add` (after your card) and `enable` / `reconnect` start the
+- **Starts programs** only through MCP: `mcp_manager add` / `update` (after your card) and `enable` / `reconnect` start the
   server's command, the same way Hermes does for any MCP server you configure. It never runs a shell itself,
   refuses a shell as an MCP command, and refuses literal secrets (only `${VAR}` references to `~/.hermes/.env`).
 - **Network:** none of its own. Remote MCP servers it adds are reached by Hermes' MCP client, and
@@ -67,7 +69,7 @@ Read this before you install it.
 
 1. **No card.** Listing, reloading and reading the log. Turning off or deleting (to a backup) a plugin
    Hermes made with `plugin_manager create`. Any change to the skills Hermes made with `skill_manage create`
-   and the MCP servers it added with `mcp_manager add` (you already saw the add card). These work from any chat.
+   and the MCP servers it added with `mcp_manager add` (you already saw the add card), except an `update`. These work from any chat.
 2. **Approval card, in any chat.** Plugin code never runs without a card you saw:
    - turning on a plugin Hermes made. The card lists its files and line count, and its "Always allow" key
      includes a hash of the code (`plugin-manager:enable:<name>:<hash>`), so it never covers code that changed
@@ -79,7 +81,7 @@ Read this before you install it.
 3. **Approval card, from the main chat only.** Asked in another chat, these are refused, and that chat is told to ask the main chat.
    - any change to your own plugins, skills or servers,
    - every plugin rename, even of one Hermes made,
-   - every MCP `add`, because it runs a program or connects to a URL,
+   - every MCP `add` and `update`, because each picks the program it runs or the URL it connects to. The update card shows the server before and after; a value you wrote by hand (not a `${VAR}` reference) shows as `***`,
    - enabling any plugin, even one Hermes made, whose `plugin.yaml` asks for env keys, packages to install, capabilities or a sign-in. Capabilities stay off even then: Hermes grants them only after you consent in Terminal (`hermes plugins capabilities <name>`, then `hermes plugins enable <name>`),
    - terminal commands that install code from the internet (pip, uv, npm, pnpm, yarn, bun, `npx`, `uvx`, `git clone`, `curl | sh`) into `~/.hermes`.
 
@@ -90,7 +92,7 @@ Read this before you install it.
 
    Paths are compared after resolving them (the terminal `workdir`, a `cd` in the command, `~`, `$HOME`, `$HERMES_HOME`, `/./`, `..` and symlinks), and a card always shows the whole command. A command too long to show on a card is refused.
 
-   Each card's "Always allow" covers one action on one item. For example, `skill-manager:disable:notes` never covers another skill or another action. An MCP add's key also includes the exact command, so "Always" never pre-approves a different program.
+   Each card's "Always allow" covers one action on one item. For example, `skill-manager:disable:notes` never covers another skill or another action. An MCP add's or update's key also includes the exact resulting entry, so "Always" never pre-approves a different program.
 4. **Always.**
    - The manager never disables, deletes or renames itself.
    - Hermes can't delete your plugins.
@@ -133,9 +135,20 @@ Every line in `changes.jsonl` has an id. A change that landed also stores its op
 | skill enable / disable | disable / enable |
 | MCP enable / disable | disable / enable |
 | MCP add (Hermes' own) | remove it from config and stop it |
+| MCP update | put the old entry back from its backup and reconnect (refused if the server changed again since, or the backup was edited) |
 | MCP reconnect, plugin reload, a change that changed nothing | no undo |
 
 `plugin_manager action=undo id=<id>` undoes one change; with no id it undoes the newest one that isn't undone yet, and the card pins that exact change. Undo follows the same rules as doing the opposite by hand: undoing a change to your item needs a card in the main chat, undoing a rename always needs a card, undoing a change to Hermes' own item needs none, except that putting back a deleted plugin that was on asks (in any chat) unless `trust_own_items` is set. The undo is logged as a new line with `undoes: <id>`, and a change can be undone only once.
+
+## Updating an MCP server
+
+`mcp_manager action=update name=<server>` changes an existing server in place and reconnects it, so the new settings work without a restart. Pass only what changes: `url`, `command`, `args`, `env`, `headers`, `timeout`, `connect_timeout`. Everything else stays as it was.
+
+- `url` makes the server remote and drops `command`, `args` and `env`. `command` makes it local and drops `url`, `headers` and `oauth`. Giving both is refused.
+- `args` replaces the whole list. `env` and `headers` merge into the saved ones, and a key set to `""` is removed. New values must be `${VAR}` references; values you already wrote by hand are kept.
+- The result goes through the same checks as `add` (https or localhost only, no shell, Hermes' `validate_mcp_server_entry`) before anything is written. A refused update leaves config.yaml as it was.
+- Every update shows a card in the main chat, even for a server Hermes added, because it decides what runs. A server Hermes added stays Hermes' own after an update you approved.
+- To turn a server on or off, use `enable` / `disable`.
 
 ## Sign-in for MCP servers
 
@@ -148,7 +161,7 @@ Limit: unless the server pins its own `oauth.redirect_uri`, the link returns to 
 | Change | New chats | Open chats |
 |---|---|---|
 | MCP server on, added, or reconnected with the same tools | have its tools | its tools are added at the end of the tool list on the next turn, so the prompt cache is kept |
-| MCP server off, or reconnected with changed tools | don't have them | the next turn re-reads the prompt cache from where those tools were (one turn costs more) |
+| MCP server off, or reconnected (or updated) with changed tools | don't have them | the next turn re-reads the prompt cache from where those tools were (one turn costs more) |
 | Skill on or off | the skill list shows the change | prompt stays the same (cache kept); a skill that is off stops loading |
 | Plugin code fix + reload | yes | the fixed code runs at once |
 | New plugin tool or prompt text | yes | not until a new chat |
@@ -184,7 +197,7 @@ these internals. `hermes plugins validate` lists them as warnings (it never patc
   `agent.skill_commands.reload_skills`, `agent.prompt_builder.clear_skills_system_prompt_cache`,
   `agent.skill_utils.ESSENTIAL_SKILLS`,
 - MCP: `tools.mcp_tool_discovery` (`get_mcp_status`, `reconcile_mcp_servers_with_config`, `discover_mcp_tools`),
-  `tools.mcp_tool_lifecycle.shutdown_mcp_servers`, `tools.mcp_tool._mcp_registry_scope`,
+  `tools.mcp.lifecycle.shutdown_mcp_servers` (`tools.mcp_tool_lifecycle` on older Hermes), `tools.mcp_tool._mcp_registry_scope`,
   `tools.mcp_oauth.suppress_interactive_oauth`, `tools.mcp_tool_common.mcp_server_enabled`,
   `hermes_cli.mcp_config.redact_mcp_probe_text`, `hermes_cli.mcp_security.validate_mcp_server_entry`,
   `hermes_cli.mcp_catalog.record_mcp_install`, `tools.connectors.mcp_oauth.start`.

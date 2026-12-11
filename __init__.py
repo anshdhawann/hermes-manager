@@ -2,7 +2,7 @@
 
 * ``plugin_manager`` tool: list, create, enable, disable, delete, rename, reload, log, undo
 * ``skill_manager`` tool:  list, enable, disable (skill_manage keeps create/edit/delete)
-* ``mcp_manager`` tool:    list, add, enable, disable, reconnect, login (sign-in link)
+* ``mcp_manager`` tool:    list, add, update, enable, disable, reconnect, login (sign-in link)
 * ``hermes reload-plugins`` (Terminal) and ``/reload-plugins`` (any chat); ``/manager-log`` shows changes
   with their ids, ``/manager-undo [id]`` undoes one (no card: the user typed it)
 
@@ -10,7 +10,7 @@ Permissions:
 1. No card: list, reload, log; turning off or deleting a plugin Hermes made; changes to the skills and MCP
    servers Hermes made (the ledger, not a label).
 2. Card, main chat only: any change to the user's plugins, skills or servers; every rename; every MCP
-   add; enabling a plugin that asks for env keys or capabilities. A card in any chat: installing code from
+   add and update; enabling a plugin that asks for env keys or capabilities. A card in any chat: installing code from
    the internet into ~/.hermes, editing the files of a plugin Hermes did not make and, unless the user set
    ``trust_own_items: true``, turning on a plugin Hermes made or editing one that is on. So no plugin code
    runs that the user has not seen a card for.

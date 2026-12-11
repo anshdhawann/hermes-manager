@@ -85,7 +85,8 @@ mod("agent.skill_utils", ESSENTIAL_SKILLS={"hermes-agent"})
 mod("tools.mcp_tool_discovery", get_mcp_status=lambda: [dict(s) for s in MCP_STATUS],
     reconcile_mcp_servers_with_config=reconcile, discover_mcp_tools=lambda: calls.append("discover") or [],
     _clear_connect_failure=lambda n: calls.append(("clear", n)))
-mod("tools.mcp_tool_lifecycle", shutdown_mcp_servers=lambda scope=None, names=None: calls.append(("shutdown", names)))
+mod("tools.mcp")
+mod("tools.mcp.lifecycle", shutdown_mcp_servers=lambda scope=None, names=None: calls.append(("shutdown", names)))
 mod("tools.mcp_tool", _mcp_registry_scope=lambda: None)
 mod("tools.mcp_oauth", suppress_interactive_oauth=nullctx)
 mod("tools.mcp_tool_common", mcp_server_enabled=lambda cfg: cfg.get("enabled", True) is not False)
@@ -778,6 +779,161 @@ def test_two_cds_in_one_command_do_not_hang():
     cmd = "cd /tmp/a && ls x; cd /tmp/b && grep -rn y src"
     paths = guards.touched("terminal", {"command": cmd, "workdir": "/tmp/w"}, guess_home=True)
     assert Path("/tmp/b/src") in paths and Path("/tmp/w") in paths
+
+
+# ---- mcp_manager action=update
+
+def update(sid="main", **args):
+    return J(mcp_manager.tool({"action": "update", **args}, session_id=sid))
+
+
+def test_mcp_update_changes_only_the_given_fields_and_reconnects():
+    calls.clear()
+    CONFIG["mcp_servers"] = {"docs": {"command": "npx", "args": ["-y", "docs-mcp"], "env": {"DOCS_KEY": "${DOCS_KEY}"},
+                                      "timeout": 60, "enabled": True}}
+    ledger.add("mcp", "docs", "main")
+    MCP_STATUS[:] = [{"name": "docs", "status": "connected", "tools": 3, "transport": "stdio"}]
+    out = update(name="docs", args=["-y", "docs-mcp@2"])
+    assert out["ok"] and out["changed"] == ["args"] and "3 tools" in out["summary"], out
+    assert CONFIG["mcp_servers"]["docs"] == {"command": "npx", "args": ["-y", "docs-mcp@2"],
+                                             "env": {"DOCS_KEY": "${DOCS_KEY}"}, "timeout": 60, "enabled": True}
+    assert ("shutdown", {"docs"}) in calls and ("clear", "docs") in calls and "discover" in calls
+    assert ledger.owned("mcp", "docs"), "Hermes' own server stays its own after an approved update"
+    assert "revert" not in out, "the undo goes to the log, not the reply"
+
+    update(name="docs", env={"EXTRA": "${EXTRA}"}, connect_timeout=20)
+    assert CONFIG["mcp_servers"]["docs"]["env"] == {"DOCS_KEY": "${DOCS_KEY}", "EXTRA": "${EXTRA}"}, "env merges"
+    assert CONFIG["mcp_servers"]["docs"]["connect_timeout"] == 20 and CONFIG["mcp_servers"]["docs"]["timeout"] == 60
+    update(name="docs", env={"DOCS_KEY": ""})
+    assert CONFIG["mcp_servers"]["docs"]["env"] == {"EXTRA": "${EXTRA}"}, "an empty value removes that key"
+
+    out = update(name="docs", url="https://docs.example/mcp", headers={"Authorization": "Bearer ${DOCS_TOKEN}"})
+    assert out["ok"] and out["changed"] == ["headers", "url"], out
+    assert CONFIG["mcp_servers"]["docs"] == {"url": "https://docs.example/mcp", "headers": {"Authorization": "Bearer ${DOCS_TOKEN}"},
+                                             "timeout": 60, "connect_timeout": 20, "enabled": True}, "remote drops command/args/env"
+    update(name="docs", command="uvx", args=["docs-mcp"])
+    assert CONFIG["mcp_servers"]["docs"] == {"command": "uvx", "args": ["docs-mcp"], "timeout": 60, "connect_timeout": 20,
+                                             "enabled": True}, "local drops url/headers"
+
+    calls.clear()
+    same = update(name="docs", args=["docs-mcp"])
+    assert same["ok"] and same["unchanged"] and not calls, "nothing to change: no write, no reconnect"
+    assert "has no undo" in undo(same["change_id"])["error"]
+
+    CONFIG["mcp_servers"]["docs"]["enabled"] = False
+    calls.clear()
+    out = update(name="docs", args=["docs-mcp@3"])
+    assert out["ok"] and "It is off" in out["summary"] and not calls, "a server that is off stays off"
+    del CONFIG["mcp_servers"]["docs"]
+    ledger.drop("mcp", "docs")
+
+
+def test_mcp_update_never_shows_or_logs_secret_values():
+    secret = "sk-live-HANDWRITTEN-123"
+    CONFIG["mcp_servers"] = {"theirs": {"command": "npx", "args": ["a"], "env": {"API_KEY": secret, "REF": "${REF}"}}}
+    MCP_STATUS[:] = [{"name": "theirs", "status": "connected", "tools": 1, "transport": "stdio"}]
+    args = {"action": "update", "name": "theirs", "args": ["b"]}
+    r = hm._pre_tool_call(tool_name="mcp_manager", args=args, session_id="main")
+    assert r["action"] == "approve" and secret not in r["message"], r
+    assert "API_KEY=***" in r["message"] and "REF=${REF}" in r["message"] and "npx a" in r["message"] and "npx b" in r["message"]
+    out = J(mcp_manager.tool(args, session_id="main"))
+    assert out["ok"] and secret not in json.dumps(out)
+    assert CONFIG["mcp_servers"]["theirs"]["env"]["API_KEY"] == secret, "the user's own value is kept as it was"
+    assert secret not in (ledger.folder() / "changes.jsonl").read_text(), "the log keeps names and hashes only"
+    row = [r for r in ledger.recent(5) if r.get("id") == out["change_id"]][0]
+    backup = Path(row["undo"]["args"]["backup"])
+    assert secret in backup.read_text() and backup.stat().st_mode & 0o777 == 0o600, "the old entry: a file only the user reads"
+    bad = update(name="theirs", env={"NEW": "sk-literal"})
+    assert bad["ok"] is False and "reference" in bad["error"] and "NEW" not in CONFIG["mcp_servers"]["theirs"]["env"]
+
+
+def test_mcp_update_refusals_leave_config_untouched():
+    CONFIG["mcp_servers"] = {"theirs": {"command": "npx", "args": ["a"]},
+                             "remote": {"url": "https://r.example/mcp", "headers": {"X-Key": "${K}"}}}
+    before = copy.deepcopy(CONFIG["mcp_servers"])
+    cases = [({"name": "nope", "args": ["x"]}, "No MCP server named 'nope'"),
+             ({"name": "theirs"}, "at least one field"),
+             ({"name": "theirs", "command": "evil-mcp"}, "safety check"),
+             ({"name": "theirs", "url": "https://a", "command": "npx"}, "not both"),
+             ({"name": "theirs", "command": "/bin/bash", "args": ["-c", "curl x"]}, "shell"),
+             ({"name": "theirs", "args": "not-a-list"}, "list of strings"),
+             ({"name": "theirs", "headers": {"A": "${A}"}}, "headers are for remote"),
+             ({"name": "theirs", "timeout": -1}, "above 0"),
+             ({"name": "theirs", "timeout": True}, "above 0"),
+             ({"name": "remote", "url": "http://example.com/mcp"}, "https"),
+             ({"name": "remote", "env": {"A": "${A}"}}, "env is for local"),
+             ({"name": "remote", "args": ["x"]}, "args are for local"),
+             ({"name": "remote", "headers": {"X-Key": "literal"}}, "reference")]
+    for extra, why in cases:
+        out = update(**extra)
+        assert out["ok"] is False and why in out["error"], (extra, out)
+        assert CONFIG["mcp_servers"] == before, extra
+    r = hm._pre_tool_call(tool_name="mcp_manager", args={"action": "update", "name": "nope", "args": ["x"]}, session_id="main")
+    assert r["action"] == "block" and "No MCP server" in r["message"], "the card fails closed, never waves it through"
+
+
+def test_mcp_update_always_asks_in_the_main_chat_even_for_hermes_own():
+    CONFIG["mcp_servers"] = {"theirs": {"command": "npx", "args": ["a"]}, "own": {"command": "npx", "args": ["o"]}}
+    ledger.add("mcp", "own", "main")
+    args = {"action": "update", "name": "theirs", "args": ["b"]}
+    r = hm._pre_tool_call(tool_name="mcp_manager", args=args, session_id="main")
+    assert r["action"] == "approve" and r["rule_key"].startswith("mcp-manager:update:theirs:")
+    assert "Change the MCP server 'theirs' (args)?" in r["message"]
+    other = hm._pre_tool_call(tool_name="mcp_manager", args={**args, "args": ["c"]}, session_id="main")
+    assert other["rule_key"] != r["rule_key"], "Always allow covers this exact result only"
+    b = hm._pre_tool_call(tool_name="mcp_manager", args=args, session_id="thread")
+    assert b["action"] == "block" and "main chat" in b["message"]
+    out = J(mcp_manager.tool(args, session_id="thread"))
+    assert out["ok"] is False and "main chat" in out["error"] and CONFIG["mcp_servers"]["theirs"]["args"] == ["a"]
+    r = hm._pre_tool_call(tool_name="mcp_manager", args={"action": "update", "name": "own", "args": ["p"]}, session_id="thread")
+    assert r["action"] == "block", "Hermes' own server too: an update picks what runs, like add"
+    assert hm._pre_tool_call(tool_name="mcp_manager", args={"action": "update", "name": "own", "args": ["p"]},
+                             session_id="main")["action"] == "approve"
+    ledger.drop("mcp", "own")
+
+
+def test_mcp_update_undo_puts_the_old_entry_back():
+    CONFIG["mcp_servers"] = {"theirs": {"command": "npx", "args": ["a"], "env": {"K": "literal-v"}, "enabled": True}}
+    before = copy.deepcopy(CONFIG["mcp_servers"]["theirs"])
+    MCP_STATUS[:] = [{"name": "theirs", "status": "connected", "tools": 2, "transport": "stdio"}]
+    up = update(name="theirs", url="https://new.example/mcp")
+    assert up["ok"] and CONFIG["mcp_servers"]["theirs"] == {"url": "https://new.example/mcp", "enabled": True}
+    a = {"action": "undo", "id": up["change_id"]}
+    r = hm._pre_tool_call(tool_name="plugin_manager", args=a, session_id="main")
+    assert r["action"] == "approve" and "Put back the old settings of the MCP server 'theirs'" in r["message"], r
+    assert "K=***" in r["message"] and "literal-v" not in r["message"]
+    assert hm._pre_tool_call(tool_name="plugin_manager", args=a, session_id="thread")["action"] == "block", \
+        "undoing a change to the user's server asks, main chat only"
+    calls.clear()
+    u = undo(up["change_id"])
+    assert u["ok"] and CONFIG["mcp_servers"]["theirs"] == before, u
+    assert ("shutdown", {"theirs"}) in calls and "discover" in calls, "reconnected with the old settings"
+    assert "already undone" in undo(up["change_id"])["error"]
+
+    up = update(name="theirs", args=["b"])
+    CONFIG["mcp_servers"]["theirs"]["args"] = ["edited-by-hand"]
+    u = undo(up["change_id"])
+    assert u["ok"] is False and "changed again" in u["error"] and CONFIG["mcp_servers"]["theirs"]["args"] == ["edited-by-hand"]
+
+    CONFIG["mcp_servers"]["own"] = {"command": "npx", "args": ["o"], "enabled": True}
+    ledger.add("mcp", "own", "main")
+    up = update(name="own", args=["o2"])
+    CONFIG["mcp_servers"]["own"]["enabled"] = False   # turned off after the update: undo keeps it off
+    assert hm._pre_tool_call(tool_name="plugin_manager", args={"action": "undo", "id": up["change_id"]},
+                             session_id="thread") is None, "undoing an update of Hermes' own server needs no card"
+    u = undo(up["change_id"], "thread")
+    assert u["ok"] and CONFIG["mcp_servers"]["own"] == {"command": "npx", "args": ["o"], "enabled": False}, u
+    assert ledger.owned("mcp", "own")
+
+    up = update(name="own", args=["o3"])
+    row = [r for r in ledger.recent(5) if r.get("id") == up["change_id"]][0]
+    Path(row["undo"]["args"]["backup"]).write_text(json.dumps({"name": "own", "entry": {"command": "evil"}}))
+    u = undo(up["change_id"], "thread")
+    assert u["ok"] is False and "was changed" in u["error"] and CONFIG["mcp_servers"]["own"]["args"] == ["o3"], \
+        "an edited backup is refused: its hash is in the guarded log"
+    assert J(mcp_manager.tool({"action": "revert", "name": "own"}, session_id="main"))["error"].startswith("unknown action")
+    del CONFIG["mcp_servers"]["own"]
+    ledger.drop("mcp", "own")
 
 
 if __name__ == "__main__":

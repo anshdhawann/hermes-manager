@@ -103,6 +103,25 @@ out = J(hm.mcp_manager.tool({"action": "reconnect", "name": "echo"}, session_id=
 check("MCP reconnect comes back connected", out.get("ok") and out["server"].get("status") == "connected", out)
 out = J(hm.mcp_manager.tool({"action": "add", "name": "leaky", "command": "npx", "env": {"K": "sk-123"}}, session_id="main"))
 check("MCP add refuses a literal secret", out.get("ok") is False and "reference" in out.get("error", ""), out)
+server2 = HOME / "echo_server_v2.py"
+shutil.copy(server, server2)
+upd = {"action": "update", "name": "echo", "args": [str(server2)], "timeout": 30}
+a, m, k = directive("mcp_manager", upd, "thread-x")
+check("MCP update: blocked outside the main chat, even for Hermes' own server", a == "block", (a, m))
+a, m, k = directive("mcp_manager", upd, "main")
+check("MCP update: card shows before and after", a == "approve" and str(server) in m and str(server2) in m
+      and k.startswith("mcp-manager:update:echo:"), m)
+out = J(hm.mcp_manager.tool(upd, session_id="main"))
+entry = yaml.safe_load((HOME / "config.yaml").read_text())["mcp_servers"]["echo"]
+check("MCP update writes only the given fields and reconnects the real server",
+      out.get("ok") and out["server"].get("status") == "connected" and entry["args"] == [str(server2)]
+      and entry["timeout"] == 30 and entry["command"] == sys.executable, (out, entry))
+check("MCP update keeps it Hermes' own", directive("mcp_manager", {"action": "reconnect", "name": "echo"}, "thread-x")[0] is None)
+u = J(hm._tool({"action": "undo", "id": out["change_id"]}, session_id="thread-x"))
+entry = yaml.safe_load((HOME / "config.yaml").read_text())["mcp_servers"]["echo"]
+srv = {r["name"]: r for r in J(hm.mcp_manager.tool({"action": "list"}))["servers"]}.get("echo", {})
+check("undo of an MCP update puts the old entry back and reconnects it",
+      u.get("ok") and entry["args"] == [str(server)] and "timeout" not in entry and srv.get("status") == "connected", (u, entry, srv))
 
 # ---- plugins: create, load, rename, delete --------------------------------------------------------
 out = J(hm._tool({"action": "create", "name": "helper", "description": "Live test helper"}, session_id="thread-x"))

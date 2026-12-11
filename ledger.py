@@ -95,6 +95,15 @@ def drop(kind: str, name: str) -> None:
             _write(data)
 
 
+def refresh(kind: str, name: str) -> None:
+    """Record what Hermes' own item is now, after a change the user approved (an MCP update), so it stays Hermes'."""
+    with _lock:
+        data = _read()
+        if name in data[kind]:
+            data[kind][name]["fp"] = _fingerprint(kind, name)
+            _write(data)
+
+
 def rename(kind: str, old: str, new: str) -> None:
     with _lock:
         data = _read()
